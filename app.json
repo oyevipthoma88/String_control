@@ -1,11 +1,11 @@
 {
   "name": "Apex String Control",
-  "description": "Apex branded session controller",
+  "description": "Telegram session controller: inspect, convert and manage Telethon/Pyrogram string sessions",
   "repository": "https://github.com/oyevipthoma88/String_control",
-  "logo": "https://i.ibb.co/apex-logo.png",
   "keywords": [
     "telegram",
     "telethon",
+    "pyrogram",
     "session",
     "apex"
   ],
@@ -20,7 +20,8 @@
       "description": "Bot token from @BotFather"
     },
     "SUDOERS": {
-      "description": "Owner numeric IDs (space-separated)"
+      "description": "Owner numeric IDs (space separated)",
+      "required": false
     },
     "MONGO_URL": {
       "description": "MongoDB connection string",
@@ -31,11 +32,23 @@
       "required": false
     },
     "MUST_JOIN": {
-      "description": "Force-sub channel username",
+      "description": "Force-sub channel",
+      "required": false
+    },
+    "MUST_JOIN_2": {
+      "description": "Second force-sub channel",
       "required": false
     },
     "DISABLED": {
-      "description": "Disabled modules e.g. C J",
+      "description": "Disabled menu letters, e.g. C J",
+      "required": false
+    },
+    "SESSION_TTL": {
+      "description": "Session cache TTL in seconds",
+      "required": false
+    },
+    "LOG_LEVEL": {
+      "description": "DEBUG, INFO or WARNING",
       "required": false
     }
   },

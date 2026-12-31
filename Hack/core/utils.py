@@ -1,0 +1,187 @@
+"""Small pure helpers shared by the plugins.
+
+Everything in this module is side-effect free and unit tested.
+"""
+
+from __future__ import annotations
+
+import html
+import re
+import unicodedata
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+from typing import Any, TypeVar
+
+T = TypeVar("T")
+
+DIVIDER = "━━━━━━━━━━━━━━━"
+MAX_MESSAGE = 4096
+SAFE_MESSAGE = 3800
+
+_INVITE_RE = re.compile(r"(?:https?://)?t\.me/(?:joinchat/|\+)([A-Za-z0-9_-]+)")
+_PRIVATE_LINK_RE = re.compile(r"(?:https?://)?t\.me/c/(\d+)(?:/\d+)?")
+_PUBLIC_LINK_RE = re.compile(r"(?:https?://)?t\.me/([A-Za-z0-9_]{3,64})")
+_USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
+_NUMERIC_RE = re.compile(r"^-?\d+$")
+_URL_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
+# Telegram login codes are 5 or 6 digits. Codes can arrive with unicode digits,
+# zero-width characters or grouped as "123 456", so every candidate string is
+# normalised before matching.
+_DIGIT_TRANSLATION = str.maketrans(
+    {
+        # Arabic-Indic
+        "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4",
+        "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9",
+        # Extended Arabic-Indic (Persian)
+        "۰": "0", "۱": "1", "۲": "2", "۳": "3", "۴": "4",
+        "۵": "5", "۶": "6", "۷": "7", "۸": "8", "۹": "9",
+        # Devanagari
+        "०": "0", "१": "1", "२": "2", "३": "3", "४": "4",
+        "५": "5", "६": "6", "७": "7", "८": "8", "९": "9",
+        # Bengali
+        "০": "0", "১": "1", "২": "2", "৩": "3", "৪": "4",
+        "৫": "5", "৬": "6", "৭": "7", "৮": "8", "৯": "9",
+    }
+)
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_GROUPED_DIGITS_RE = re.compile(
+    r"(?<!\d)(\d{1,3}(?:[ \u00a0\u202f\u2011\-\u2010-\u2015]\d{1,3}){1,3})(?!\d)"
+)
+
+_OTP_CONTEXT_RE = re.compile(
+    r"(?:login\s*code|log[\s-]*in\s*code|verification\s*code|security\s*code|"
+    r"confirmation\s*code|one[\s-]*time\s*(?:code|password)|passcode|otp|code)"
+    r"[^0-9]{0,20}(?<!\d)(\d{4,6})(?!\d)",
+    re.IGNORECASE,
+)
+_OTP_PLAIN_RE = re.compile(r"(?<!\d)(\d{5,6})(?!\d)")
+
+
+def normalize_digits(text: object) -> str:
+    """Fold unicode digits, zero-width characters and grouped digit runs."""
+    cleaned = unicodedata.normalize("NFKC", "" if text is None else str(text))
+    cleaned = cleaned.translate(_DIGIT_TRANSLATION)
+    cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
+
+    def _compact(match: re.Match[str]) -> str:
+        digits = re.sub(r"\D", "", match.group(1))
+        return digits if 5 <= len(digits) <= 6 else match.group(1)
+
+    return _GROUPED_DIGITS_RE.sub(_compact, cleaned)
+
+
+def esc(value: Any) -> str:
+    """Escape user supplied text for Telegram's HTML parse mode."""
+    return html.escape("" if value is None else str(value), quote=False)
+
+
+def is_http_url(value: object) -> bool:
+    return isinstance(value, str) and bool(_URL_RE.match(value.strip()))
+
+
+def chunk_text(text: str, limit: int = SAFE_MESSAGE) -> list[str]:
+    """Split ``text`` into chunks that fit in a Telegram message."""
+    text = text or ""
+    if len(text) <= limit:
+        return [text] if text else []
+    chunks: list[str] = []
+    current: list[str] = []
+    size = 0
+    for line in text.splitlines(keepends=True):
+        while len(line) > limit:
+            if current:
+                chunks.append("".join(current))
+                current, size = [], 0
+            chunks.append(line[:limit])
+            line = line[limit:]
+        if size + len(line) > limit:
+            chunks.append("".join(current).rstrip())
+            current, size = [], 0
+        current.append(line)
+        size += len(line)
+    if current:
+        chunks.append("".join(current).rstrip())
+    return chunks
+
+
+def human_duration(seconds: float) -> str:
+    seconds = int(max(0, seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes, seconds = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes}m {seconds}s"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours}h {minutes}m"
+    days, hours = divmod(hours, 24)
+    return f"{days}d {hours}h"
+
+
+@dataclass(frozen=True)
+class Target:
+    """A chat/peer reference parsed from user input."""
+
+    kind: str  # "id" | "username" | "invite" | "private-link"
+    value: Any
+
+    def __str__(self) -> str:  # pragma: no cover - convenience only
+        return str(self.value)
+
+
+def parse_target(raw: object) -> Target:
+    """Turn user input into a peer reference.
+
+    Accepts numeric ids (``-1001234``), usernames (``@name`` / ``name``),
+    public links (``t.me/name``), invite links (``t.me/+hash``) and private
+    message links (``t.me/c/1234/5`` -> ``-1001234``).
+    """
+    if not isinstance(raw, str):
+        raise ValueError("send a username, id or link")
+    text = raw.strip()
+    if not text:
+        raise ValueError("send a username, id or link")
+
+    if match := _INVITE_RE.match(text):
+        return Target("invite", match.group(1))
+    if match := _PRIVATE_LINK_RE.match(text):
+        return Target("id", int(f"-100{match.group(1)}"))
+    if match := _PUBLIC_LINK_RE.match(text):
+        return Target("username", match.group(1))
+
+    text = text.lstrip("@")
+    if _NUMERIC_RE.match(text):
+        return Target("id", int(text))
+    if _USERNAME_RE.match(text):
+        return Target("username", text)
+    raise ValueError("send a username, numeric id or t.me link")
+
+
+def extract_otp(text: object) -> str | None:
+    """Return the 5-6 digit login code in a Telegram service message.
+
+    Handles what real clients send today: ``Login code: 123456``, codes on their
+    own line, grouped digits (``123 456``), non-ASCII digits and zero-width
+    separators. Longer digit runs are never truncated into a wrong code.
+    """
+    if not isinstance(text, str) or not text:
+        return None
+    cleaned = normalize_digits(text)
+    for pattern in (_OTP_CONTEXT_RE, _OTP_PLAIN_RE):
+        match = pattern.search(cleaned)
+        if match:
+            return match.group(1)
+    return None
+
+
+def flood_wait_seconds(exc: BaseException) -> int | None:
+    """Return Telegram's flood-wait in seconds for flood errors, else ``None``."""
+    seconds = getattr(exc, "seconds", None)
+    if isinstance(seconds, int) and "flood" in type(exc).__name__.lower():
+        return seconds
+    return None
+
+
+def paginate(items: Sequence[T], size: int) -> Iterator[Sequence[T]]:
+    for index in range(0, len(items), size):
+        yield items[index : index + size]

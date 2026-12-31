@@ -1,41 +1,78 @@
-import env
+"""Owner-only announcements to every user that ever started the bot."""
+
+from __future__ import annotations
+
 import asyncio
+import logging
+from contextlib import suppress
+
+from telethon import events
+from telethon.errors import FloodWaitError
+
+import env
 from Hack import bot
 from Hack.database import DB
+from Hack.helpers import safe
 
-from telethon import events, errors
+LOG = logging.getLogger(__name__)
 
 
-@bot.on(events.NewMessage(pattern=r"/broadcast\s*([\s\S]*)?"))
-async def broadcast(event):
-    if not DB:
-        await event.reply('Add Mongo Url First')
-        return
-    if not (event.sender_id in env.SUDOERS):
-        return
-    text = event.pattern_match.group(1)
-    reply = await event.get_reply_message()
-    if not (text or reply):
-        return await event.reply('Please Give A Text Or Reply To a Message')
-    sent = 0
-    ids = await DB.get_users()
+async def send_to_all(text: str, notify=None) -> tuple[int, int]:
+    """Send ``text`` to every stored user. Returns ``(sent, failed)``."""
+    if DB is None:
+        raise RuntimeError("MONGO_URL is not configured, so there is nobody to message")
 
-    msg = await event.reply(
-        "**Processing....\nPlease Dont Delete The Replied Message**"
-    ) if reply else await event.reply('**Processing....**')
-    for user in ids:
+    sent = failed = 0
+    async for user_id in DB.get_users():
         try:
-            await reply.forward_to(user) if reply else await bot.send_message(
-                user, text)
+            await bot.send_message(user_id, text, parse_mode="html", link_preview=False)
             sent += 1
-            await asyncio.sleep(0.8)
-        except errors.rpcerrorlist.FloodWaitError as fwerr:
-            await asyncio.sleep(fwerr.seconds + 5)
+        except FloodWaitError as exc:
+            await asyncio.sleep(exc.seconds + 1)
+            with suppress(Exception):
+                await bot.send_message(user_id, text, parse_mode="html", link_preview=False)
+                sent += 1
+                continue
+            failed += 1
         except Exception:
-            continue
+            # Retry once without HTML in case the owner's markup is invalid.
+            try:
+                await bot.send_message(user_id, text, link_preview=False)
+                sent += 1
+            except Exception:
+                failed += 1
+        if notify is not None and (sent + failed) % 20 == 0:
+            await notify(f"📨 {sent} sent · {failed} failed")
+        await asyncio.sleep(0.05)
+    return sent, failed
 
-    result = f"**Broadcasted In {len(ids)} Chats **"
-    try:
-        await msg.edit(result)
-    except:
-        await event.reply(result)
+
+@bot.on(events.NewMessage(pattern=r"^/broadcast(?:@\w+)?(?:\s+([\s\S]+))?$"))
+@safe
+async def broadcast_command(event) -> None:
+    if not env.CONFIG.is_owner(event.sender_id):
+        return
+    if not event.is_private:
+        return await event.reply("Please run broadcasts in a private chat.")
+
+    text = (event.pattern_match.group(1) or "").strip()
+    reply = await event.get_reply_message()
+    if reply is not None and not text:
+        text = reply.message or ""
+    if not text:
+        return await event.reply(
+            "Usage: <code>/broadcast your message</code>\n"
+            "or reply to a message with <code>/broadcast</code>.",
+            parse_mode="html",
+        )
+
+    status = await event.reply("📨 Broadcasting…")
+    sent, failed = await send_to_all(text, notify=lambda body: status.edit(body))
+    await status.edit(
+        f"✅ <b>Broadcast finished</b>\nSent: <code>{sent}</code>\nFailed: <code>{failed}</code>",
+        parse_mode="html",
+    )
+    LOG.info("broadcast by %s: sent=%s failed=%s", event.sender_id, sent, failed)
+
+
+__all__ = ["send_to_all"]

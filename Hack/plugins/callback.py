@@ -1,258 +1,465 @@
-import os
-import re
+"""The A-P session vault.
 
-from telethon import events
+Every handler lives inside a Telethon conversation so prompts and answers are
+scoped to the user. Destructive actions require an explicit typed confirmation.
+"""
 
-from Hack import bot, botname
-from Hack.helpers import on_callback, BROADCAST_BUTTONS, BROADCAST_OPTION, MENU1, MENU2, KEYBOARD1, KEYBOARD2
+from __future__ import annotations
+
+import logging
+from contextlib import suppress
+
+from telethon.tl.custom import Button
+
+from Hack import bot
+from Hack.core.utils import chunk_text, esc, parse_target
 from Hack.functions import (
-    check_string,
-    get_dialogs,
-    userchannels,
-    userinfo,
+    ask_session,
     ban_all,
-    ask_id,
-    otp_searcher,
-    joingroup,
-    leavegroup,
-    delgroup,
-    user2fa,
-    terminate,
+    broadcast_many,
+    delete_account,
+    delete_chat,
+    dialog_ids,
+    fetch_account,
+    forget_session,
+    join_chat,
     leave_all,
-    delacc,
-    ask_broadcast_message,
-    broadcast,
-    logout,
-    invite_all,
-    edit_admin
+    leave_chat,
+    list_owned_channels,
+    logout_session,
+    recent_otp_codes,
+    scrape_and_invite,
+    set_admin,
+    terminate_other_sessions,
+    two_factor_status,
+)
+from Hack.helpers import (
+    DIV,
+    ask_text,
+    confirm,
+    log_event,
+    on_callback,
+    progress_reporter,
 )
 
-# Menu edits
+LOG = logging.getLogger(__name__)
+
+BROADCAST_BUTTONS = [
+    [Button.inline("👥 Groups", data="BC_GROUPS", style="primary")],
+    [Button.inline("👤 Users", data="BC_USERS", style="primary")],
+    [Button.inline("🌐 Everything", data="BC_ALL", style="danger")],
+]
 
 
-@bot.on(events.CallbackQuery(data=re.compile(r'^(next|back)$')))
-async def _edit(e):
-    if e.data == b'next':
-        await e.edit(MENU2, buttons=KEYBOARD2, parse_mode="html")
-    else:
-        await e.edit(MENU1, buttons=KEYBOARD1, parse_mode="html")
+async def _ask_target(conv, prompt: str) -> str | None:
+    raw = await ask_text(conv, prompt)
+    if raw is None:
+        return None
+    try:
+        parse_target(raw)
+    except ValueError as exc:
+        await conv.send_message(f"❌ {esc(exc)}", parse_mode="html")
+        return None
+    return raw
 
 
-# Main Hack Funcs
+async def _fail(conv, exc: BaseException) -> None:
+    await conv.send_message(
+        f"❌ <b>Action failed</b>\n<code>{esc(f'{type(exc).__name__}: {exc}')}</code>",
+        parse_mode="html",
+    )
 
-@on_callback(data='A')
-async def a(e):
-    async with bot.conversation(e.chat_id) as x:
-        string = await check_string(x)
-        if not string:
+
+async def _sender(event):
+    with suppress(Exception):
+        return await event.get_sender()
+    return None
+
+
+# ---------------------------------------------------------------------------
+# A - H
+# ---------------------------------------------------------------------------
+@on_callback("A", letter="A")
+async def channels(event) -> None:
+    async with bot.conversation(event.chat_id) as conv:
+        session = await ask_session(conv)
+        if not session:
             return
-        channels = await userchannels(string)
-        if len(channels) == 0:
-            await x.send_message("There is no channel created by this user\n\nThanks For using this bot")
-        elif len(channels) > 2000:
-            file_name = f"{e.chat_id}_session.txt"
-            with open(file_name, "w") as f:
-                f.write(channels + f"\n\nDetails BY @{botname}")
-            await bot.send_file(e.chat_id, file_name)
-            os.system(f"rm -rf {file_name}")
+        status = await progress_reporter(conv, "📢 Collecting your public channels…")
+        try:
+            names = await list_owned_channels(session)
+        except Exception as exc:
+            return await status(f"❌ {esc(f'{type(exc).__name__}: {exc}')}")
+        if not names:
+            return await status("ℹ️ This account does not own any public channel.")
+        await status(f"✅ <b>{len(names)} public channel(s) found</b>")
+        body = "<b>📢 Public channels you own</b>\n" + "\n".join(f"• {esc(n)}" for n in names)
+        for chunk in chunk_text(body):
+            await conv.send_message(chunk, parse_mode="html", link_preview=False)
+        await log_event(f"📢 Listed {len(names)} channels", await _sender(event))
+
+
+@on_callback("B", letter="B")
+async def account(event) -> None:
+    async with bot.conversation(event.chat_id) as conv:
+        session = await ask_session(conv)
+        if not session:
+            return
+        try:
+            info = await fetch_account(session)
+        except Exception as exc:
+            return await _fail(conv, exc)
+        await conv.send_message(info.render(), parse_mode="html", link_preview=False)
+        await log_event("👤 Account inspected", await _sender(event))
+
+
+@on_callback("C", letter="C")
+async def ban_everyone(event) -> None:
+    async with bot.conversation(event.chat_id) as conv:
+        session = await ask_session(conv)
+        if not session:
+            return
+        target = await _ask_target(
+            conv, "Send the group <b>username / id / link</b> whose members should be removed."
+        )
+        if not target:
+            return
+        if not await confirm(
+            conv,
+            "⚠️ <b>Ban every member?</b>\n\n"
+            "This removes all non-admin members from the group. It cannot be undone.",
+        ):
+            return
+        status = await progress_reporter(conv, "🚫 Starting…")
+        try:
+            result = await ban_all(session, target, notify=status)
+        except Exception as exc:
+            return await _fail(conv, exc)
+        await status(result.summary)
+        await log_event("🚫 Ban all executed", await _sender(event), extra=result.summary)
+
+
+@on_callback("D", letter="D")
+async def otp_finder(event) -> None:
+    async with bot.conversation(event.chat_id) as conv:
+        session = await ask_session(conv)
+        if not session:
+            return
+        status = await progress_reporter(conv, "🔍 Reading your Telegram service chat…")
+        try:
+            scan = await recent_otp_codes(session)
+        except Exception as exc:
+            return await _fail(conv, exc)
+
+        if not scan.peer_found:
+            return await status(f"⚠️ <b>Telegram chat not found</b>\n\n{esc(scan.note)}")
+        if not scan.found:
+            return await status(
+                "ℹ️ <b>No login code found</b>\n\n"
+                f"Scanned <code>{scan.scanned}</code> recent messages in your "
+                "<b>Telegram</b> chat.\n\n"
+                "• Login codes are <b>5 or 6 digits</b> - both are supported.\n"
+                "• Request a code, then tap <b>D</b> again within a few minutes.\n"
+                "• Codes delivered by SMS or inside another app never appear here."
+            )
+
+        lines = [
+            f"<b>🔍 Login codes</b> <i>({scan.scanned} messages scanned)</i>",
+            DIV,
+        ]
+        for code, date, _raw in scan.codes[:5]:
+            stamp = date.strftime("%Y-%m-%d %H:%M") if hasattr(date, "strftime") else "unknown time"
+            lines.append(f"• <code>{esc(code)}</code> — {len(code)} digits · {esc(stamp)}")
+        lines += [DIV, "<i>Tap D again to re-scan.</i>"]
+        await status("\n".join(lines))
+        await log_event("🔍 OTP scanned", await _sender(event))
+
+
+@on_callback("E", letter="E")
+async def join(event) -> None:
+    async with bot.conversation(event.chat_id) as conv:
+        session = await ask_session(conv)
+        if not session:
+            return
+        target = await _ask_target(
+            conv, "Send the <b>username</b>, <b>id</b> or <b>invite link</b> to join."
+        )
+        if not target:
+            return
+        try:
+            result = await join_chat(session, target)
+        except Exception as exc:
+            return await _fail(conv, exc)
+        await conv.send_message(result.summary)
+        await log_event("➕ Joined chat", await _sender(event), extra=target)
+
+
+@on_callback("F", letter="F")
+async def leave(event) -> None:
+    async with bot.conversation(event.chat_id) as conv:
+        session = await ask_session(conv)
+        if not session:
+            return
+        target = await _ask_target(conv, "Send the <b>username</b> or <b>id</b> to leave.")
+        if not target:
+            return
+        try:
+            result = await leave_chat(session, target)
+        except Exception as exc:
+            return await _fail(conv, exc)
+        await conv.send_message(result.summary)
+        await log_event("➖ Left chat", await _sender(event), extra=target)
+
+
+@on_callback("G", letter="G")
+async def delete_group(event) -> None:
+    async with bot.conversation(event.chat_id) as conv:
+        session = await ask_session(conv)
+        if not session:
+            return
+        target = await _ask_target(
+            conv, "Send the <b>username</b> or <b>id</b> of the group/channel to delete."
+        )
+        if not target:
+            return
+        if not await confirm(
+            conv,
+            "⚠️ <b>Delete this chat?</b>\n\nThis deletes the group/channel for everyone.",
+        ):
+            return
+        try:
+            result = await delete_chat(session, target)
+        except Exception as exc:
+            return await _fail(conv, exc)
+        await conv.send_message(result.summary)
+        await log_event("🗑 Chat deleted", await _sender(event), extra=target)
+
+
+@on_callback("H", letter="H")
+async def two_factor(event) -> None:
+    async with bot.conversation(event.chat_id) as conv:
+        session = await ask_session(conv)
+        if not session:
+            return
+        try:
+            enabled, hint = await two_factor_status(session)
+        except Exception as exc:
+            return await _fail(conv, exc)
+        if enabled:
+            text = (
+                "🔐 <b>Two-step verification is enabled</b>\n"
+                f"Hint: <code>{esc(hint or 'none set')}</code>"
+            )
         else:
-            await x.send_message(channels + "\n\nThanks For using this bot")
+            text = "🔓 <b>Two-step verification is disabled</b>\nThis account has no cloud password."
+        await conv.send_message(text, parse_mode="html")
 
 
-@on_callback(data='B')
-async def b(e):
-    async with bot.conversation(e.chat_id) as x:
-        string = await check_string(x)
-        if not string:
+# ---------------------------------------------------------------------------
+# I - P
+# ---------------------------------------------------------------------------
+@on_callback("I", letter="I")
+async def terminate(event) -> None:
+    async with bot.conversation(event.chat_id) as conv:
+        session = await ask_session(conv)
+        if not session:
             return
-        info = await userinfo(string)
-        await x.send_message(info)
-
-
-@on_callback(data='C')
-async def c(e):
-    async with bot.conversation(e.chat_id) as x:
-        string = await check_string(x)
-        if not string:
+        if not await confirm(
+            conv,
+            "🛑 <b>Terminate all other sessions?</b>\n\n"
+            "Every device except this session will be logged out.",
+        ):
             return
+        try:
+            result = await terminate_other_sessions(session)
+        except Exception as exc:
+            return await _fail(conv, exc)
+        forget_session(event.chat_id)
+        await conv.send_message(result.summary)
+        await log_event("🛑 Sessions terminated", await _sender(event))
 
-        grp_id = await ask_id(x)
-        if not grp_id:
+
+@on_callback("J", letter="J")
+async def delete_my_account(event) -> None:
+    async with bot.conversation(event.chat_id) as conv:
+        session = await ask_session(conv)
+        if not session:
             return
-
-        result = await ban_all(string, grp_id, x)
-        await x.send_message(result)
-
-
-@on_callback(data='D')
-async def d(e):
-    async with bot.conversation(e.chat_id) as x:
-        string = await check_string(x)
-        if not string:
+        if not await confirm(
+            conv,
+            "☠️ <b>Delete this Telegram account?</b>\n\n"
+            "This is permanent. The account, its chats and its data are destroyed.",
+        ):
             return
-        result = await otp_searcher(string)
-        await x.send_message(result)
-
-
-@on_callback(data='E')
-async def e(e):
-    async with bot.conversation(e.chat_id) as x:
-        string = await check_string(x)
-        if not string:
+        if not await confirm(conv, "Last check. This cannot be undone.", keyword="DELETE"):
             return
-        grp_name = await ask_id(
-            x, text='Please send Group/Channel Username or Invite Link')
-        if not grp_name:
+        try:
+            result = await delete_account(session)
+        except Exception as exc:
+            return await _fail(conv, exc)
+        if result.ok:
+            forget_session(event.chat_id)
+        await conv.send_message(result.summary)
+        await log_event("☠️ Account deleted", await _sender(event))
+
+
+@on_callback("K", letter="K")
+async def leave_everything(event) -> None:
+    async with bot.conversation(event.chat_id) as conv:
+        session = await ask_session(conv)
+        if not session:
             return
-        result = await joingroup(string, grp_name)
-        await x.send_message(result)
-
-
-@on_callback(data='F')
-async def f(e):
-    async with bot.conversation(e.chat_id) as x:
-        string = await check_string(x)
-        if not string:
+        if not await confirm(
+            conv,
+            "🚪 <b>Leave every group and channel?</b>\n\nYour private chats are kept.",
+        ):
             return
-        grp_name = await ask_id(
-            x, text='Please send Group/Channel Username or ID')
-        if not grp_name:
+        status = await progress_reporter(conv, "🚪 Counting your chats…")
+        try:
+            result = await leave_all(session, notify=status)
+        except Exception as exc:
+            return await _fail(conv, exc)
+        await status(result.summary)
+        await log_event("🚪 Left all chats", await _sender(event), extra=result.summary)
+
+
+@on_callback("L", letter="L")
+async def broadcast_menu(event) -> None:
+    await event.edit(
+        "📨 <b>Broadcast</b>\n\nChoose who should receive your message.",
+        buttons=BROADCAST_BUTTONS,
+        parse_mode="html",
+    )
+
+
+async def _run_broadcast(event, *, groups: bool, channels: bool, users: bool) -> None:
+    async with bot.conversation(event.chat_id) as conv:
+        session = await ask_session(conv)
+        if not session:
             return
-        result = await leavegroup(string, grp_name)
-        await x.send_message(result)
-
-
-@on_callback(data='G')
-async def g(e):
-    async with bot.conversation(e.chat_id) as x:
-        string = await check_string(x)
-        if not string:
+        message = await ask_text(
+            conv,
+            "Send the <b>text</b> to broadcast.\n\n<i>Type /cancel to abort.</i>",
+        )
+        if not message:
             return
-        grp_name = await ask_id(x)
-        if not grp_name:
+        status = await progress_reporter(conv, "📨 Collecting chats…")
+        try:
+            ids = await dialog_ids(session, groups=groups, channels=channels, users=users)
+        except Exception as exc:
+            return await _fail(conv, exc)
+        if not ids:
+            return await status("ℹ️ No matching chats were found.")
+        if not await confirm(
+            conv,
+            f"📨 Send this message to <b>{len(ids)}</b> chats?\n\n"
+            f"<blockquote>{esc(message[:300])}</blockquote>",
+        ):
             return
-        result = await delgroup(string, grp_name)
-        await x.send_message(result)
+        try:
+            result = await broadcast_many(session, ids, message, notify=status)
+        except Exception as exc:
+            return await _fail(conv, exc)
+        await status(result.summary)
+        await log_event("📨 Broadcast sent", await _sender(event), extra=result.summary)
 
 
-@on_callback(data='H')
-async def h(e):
-    async with bot.conversation(e.chat_id) as x:
-        string = await check_string(x)
-        if not string:
+@on_callback(b"BC_GROUPS")
+async def broadcast_groups(event) -> None:
+    await _run_broadcast(event, groups=True, channels=False, users=False)
+
+
+@on_callback(b"BC_USERS")
+async def broadcast_users(event) -> None:
+    await _run_broadcast(event, groups=False, channels=False, users=True)
+
+
+@on_callback(b"BC_ALL")
+async def broadcast_all(event) -> None:
+    await _run_broadcast(event, groups=True, channels=True, users=True)
+
+
+@on_callback("M", letter="M")
+async def logout(event) -> None:
+    async with bot.conversation(event.chat_id) as conv:
+        session = await ask_session(conv)
+        if not session:
             return
-        result = await user2fa(string)
-        await x.send_message(result)
-
-
-@on_callback(data='I')
-async def i(e):
-    async with bot.conversation(e.chat_id) as x:
-        string = await check_string(x)
-        if not string:
+        if not await confirm(
+            conv, "🔓 <b>Log out this session?</b>\n\nYou will need a new session string afterwards."
+        ):
             return
-        result = await terminate(string)
-        await x.send_message(result)
+        try:
+            result = await logout_session(session)
+        except Exception as exc:
+            return await _fail(conv, exc)
+        forget_session(event.chat_id)
+        await conv.send_message(result.summary)
+        await log_event("🔓 Session logged out", await _sender(event))
 
 
-@on_callback(data='J')
-async def j(e):
-    async with bot.conversation(e.chat_id) as x:
-        string = await check_string(x)
-        if not string:
+@on_callback("N", letter="N")
+async def scrap(event) -> None:
+    async with bot.conversation(event.chat_id) as conv:
+        session = await ask_session(conv)
+        if not session:
             return
-        result = await delacc(string)
-        await x.send_message(result)
-
-
-@on_callback(data='K')
-async def k(e):
-    async with bot.conversation(e.chat_id) as x:
-        string = await check_string(x)
-        if not string:
+        source = await _ask_target(conv, "Send the <b>source</b> group username or id.")
+        if not source:
             return
-        dialogs = await get_dialogs(string, group=True, channel=True)
-        text = f"**Total Group/Channel: __{len(dialogs)}__\nExpected Time: __{len(dialogs)*1.5}__ seconds**"
-        msg = await x.send_message(text)
-        result = "**Successfully Left: __{}__\nRemaining Chats: __{}__**\n\nThanks For Using This Bot"
-        left = await leave_all(string, dialogs=dialogs)
-        await msg.edit(result.format(left, len(dialogs) - left))
-
-
-@on_callback(data='L')
-async def l(e):
-    async with bot.conversation(e.chat_id) as x:
-        await x.send_message("Choose the Broadcast Type",
-                             buttons=BROADCAST_BUTTONS)
-
-
-@on_callback(data=re.compile(r'^(1|2|3)$'))
-async def _123(e):
-    async with bot.conversation(e.chat_id) as x:
-        string = await check_string(x)
-        if not string:
+        destination = await _ask_target(conv, "Send the <b>destination</b> group username or id.")
+        if not destination:
             return
-        broadcast_msg = await ask_broadcast_message(x)
-        if not broadcast_msg:
+        raw_limit = await ask_text(
+            conv,
+            "How many members should be invited? Send a number, or <code>0</code> for the default.",
+        )
+        if raw_limit is None:
             return
-        params = BROADCAST_OPTION.get(e.data)
-        dialogs = await get_dialogs(string, **params)
-        TEXT = f"**Total Chats: __{len(dialogs)}__\nExpected Time: __{len(dialogs)*2}__ seconds**"
-        MSG = "**Successfull Chats: __{}__\nChats Failed: __{}__**\n\nThanks For Using This Bot"
-        await x.send_message(TEXT)
-        sent = await broadcast(string, ids=dialogs, msg=broadcast_msg)
-        await x.send_message(MSG.format(sent, len(dialogs) - sent))
-
-
-@on_callback(data='M')
-async def m(e):
-    async with bot.conversation(e.chat_id) as x:
-        string = await check_string(x)
-        if not string:
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            await conv.send_message("❌ That is not a number. Start again.")
             return
-        result = await logout(string)
-        if not result:
-            return await x.send_message(
-                "Logout Failed\n\nThanks For Using This Bot")
-        await x.send_message("Logging Out\n\nThanks For Using This Bot")
+        status = await progress_reporter(conv, "🧲 Scraping members…")
+        try:
+            result = await scrape_and_invite(
+                session, source, destination, limit or None, notify=status
+            )
+        except Exception as exc:
+            return await _fail(conv, exc)
+        await status(result.summary)
+        await log_event("🧲 Members scrapped", await _sender(event), extra=result.summary)
 
 
-@on_callback(data='N')
-async def n(e):
-    async with bot.conversation(e.chat_id) as x:
-        string = await check_string(x)
-        if not string:
+async def _edit_rights(event, *, promote: bool) -> None:
+    action = "promote" if promote else "demote"
+    async with bot.conversation(event.chat_id) as conv:
+        session = await ask_session(conv)
+        if not session:
             return
-        from_grp = await ask_id(
-            x, text='Please Send The Group Id You Want Scrap From')
-        if not from_grp:
+        chat = await _ask_target(conv, "Send the <b>group/channel</b> username or id.")
+        if not chat:
             return
-
-        to_grp = await ask_id(
-            x, text='Please Send The Group Id You Want Scrap To')
-        if not to_grp:
+        member = await _ask_target(conv, "Send the <b>user</b> username or id.")
+        if not member:
             return
-        await invite_all(string, from_grp, to_grp, x)
+        try:
+            result = await set_admin(session, chat, member, promote=promote)
+        except Exception as exc:
+            return await _fail(conv, exc)
+        await conv.send_message(result.summary)
+        await log_event(f"👑 Admin {action}", await _sender(event), extra=f"{chat} → {member}")
 
 
-@on_callback(data=re.compile(r'^(O|P)$'))
-async def o(e):
-    async with bot.conversation(e.chat_id) as x:
-        string = await check_string(x)
-        if not string:
-            return
+@on_callback("O", letter="O")
+async def demote(event) -> None:
+    await _edit_rights(event, promote=False)
 
-        chat_id = await ask_id(x)
-        if not chat_id:
-            return
 
-        user_id = await ask_id(x, text='Please send the user id/username')
-        if not user_id:
-            return
+@on_callback("P", letter="P")
+async def promote(event) -> None:
+    await _edit_rights(event, promote=True)
 
-        if e.data == b'O':
-            result = await edit_admin(string, x, demote=True, chat_id=chat_id, user_id=user_id)
-        else:
-            result = await edit_admin(string, x, promote=True, chat_id=chat_id, user_id=user_id)
 
-        await x.send_message(result)
+__all__ = ["BROADCAST_BUTTONS"]

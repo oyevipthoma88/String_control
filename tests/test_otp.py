@@ -1,0 +1,249 @@
+"""The "D" OTP finder against a fake Telegram service chat."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+
+import env
+from Hack.functions import func
+from session_fixtures import telethon_session
+
+NOW = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+
+def message(text: str, minutes_ago: int = 0):
+    return SimpleNamespace(message=text, date=NOW - timedelta(minutes=minutes_ago))
+
+
+class ServiceClient:
+    """Fake client that mimics the official "Telegram" service chat."""
+
+    def __init__(self, messages=(), *, resolve=True, dialog_fallback=False):
+        self.messages = list(messages)
+        self.resolve = resolve
+        self.dialog_fallback = dialog_fallback
+        self.limit = None
+
+    async def get_entity(self, entity):
+        if self.resolve and entity == "Telegram":
+            return SimpleNamespace(id=func.TELEGRAM_SERVICE_ID)
+        raise ValueError(f"cannot resolve {entity!r}")
+
+    def iter_dialogs(self, limit=None):
+        dialogs = (
+            [SimpleNamespace(id=func.TELEGRAM_SERVICE_ID, entity=SimpleNamespace(id=777000))]
+            if self.dialog_fallback
+            else []
+        )
+
+        async def generator():
+            for dialog in dialogs:
+                yield dialog
+
+        return generator()
+
+    def iter_messages(self, _peer, limit=None):
+        self.limit = limit
+        messages = self.messages
+
+        async def generator():
+            for item in messages:
+                yield item
+
+        return generator()
+
+
+@pytest.fixture
+def scan_env(monkeypatch):
+    monkeypatch.setattr(
+        env, "CONFIG", replace(env.CONFIG, action_delay=0, broadcast_delay=0)
+    )
+    yield monkeypatch
+
+
+def use_client(monkeypatch, client) -> None:
+    @asynccontextmanager
+    async def factory(_session):
+        yield client
+
+    monkeypatch.setattr(func, "user_client", factory)
+
+
+async def test_finds_six_and_five_digit_codes_newest_first(scan_env):
+    client = ServiceClient(
+        [
+            message("Login code: 481920. Do not give this code to anyone!", minutes_ago=1),
+            message("Some old service notice", minutes_ago=5),
+            message("Login code: 12345", minutes_ago=9),
+        ]
+    )
+    use_client(scan_env, client)
+
+    scan = await func.recent_otp_codes(telethon_session())
+
+    assert scan.found is True
+    assert scan.peer_found is True
+    assert scan.scanned == 3
+    assert [code for code, _date, _raw in scan.codes] == ["481920", "12345"]
+    assert scan.codes[0][1] == NOW - timedelta(minutes=1)
+
+
+async def test_duplicate_codes_are_reported_once(scan_env):
+    client = ServiceClient(
+        [
+            message("Login code: 777888", minutes_ago=1),
+            message("Login code: 777888", minutes_ago=2),
+        ]
+    )
+    use_client(scan_env, client)
+
+    scan = await func.recent_otp_codes(telethon_session())
+    assert [code for code, _d, _r in scan.codes] == ["777888"]
+
+
+async def test_grouped_and_unicode_codes_are_found(scan_env):
+    client = ServiceClient(
+        [
+            message("Login code: 123 456", minutes_ago=1),
+            message("Login code: \u0669\u0668\u0667\u0666\u0665\u0664", minutes_ago=2),
+        ]
+    )
+    use_client(scan_env, client)
+
+    scan = await func.recent_otp_codes(telethon_session())
+    assert {code for code, _d, _r in scan.codes} == {"123456", "987654"}
+
+
+async def test_no_codes_still_reports_how_many_messages_were_scanned(scan_env):
+    client = ServiceClient([message("Nothing to see here", minutes_ago=1)])
+    use_client(scan_env, client)
+
+    scan = await func.recent_otp_codes(telethon_session())
+
+    assert scan.codes == []
+    assert scan.found is False
+    assert scan.scanned == 1
+    assert scan.peer_found is True
+
+
+async def test_scan_looks_deeper_than_25_messages(scan_env):
+    client = ServiceClient([])
+    use_client(scan_env, client)
+
+    await func.recent_otp_codes(telethon_session())
+    assert client.limit == 50
+
+
+async def test_peer_fallback_uses_dialogs(scan_env):
+    client = ServiceClient([message("Login code: 556677")], resolve=False, dialog_fallback=True)
+    use_client(scan_env, client)
+
+    scan = await func.recent_otp_codes(telethon_session())
+    assert [code for code, _d, _r in scan.codes] == ["556677"]
+
+
+async def test_missing_service_chat_is_explained_not_raised(scan_env):
+    client = ServiceClient([], resolve=False, dialog_fallback=False)
+    use_client(scan_env, client)
+
+    scan = await func.recent_otp_codes(telethon_session())
+    assert scan.peer_found is False
+    assert "Telegram" in scan.note
+    assert scan.codes == []
+
+
+async def test_messages_without_text_are_skipped(scan_env):
+    client = ServiceClient(
+        [
+            SimpleNamespace(message=None, text=None, date=NOW),
+            SimpleNamespace(message=None, text="Login code: 314159", date=NOW),
+        ]
+    )
+    use_client(scan_env, client)
+
+    scan = await func.recent_otp_codes(telethon_session())
+    assert [code for code, _d, _r in scan.codes] == ["314159"]
+    assert scan.scanned == 2
+
+
+# ---------------------------------------------------------------------------
+# End-to-end: pressing "D"
+# ---------------------------------------------------------------------------
+class FakeStatus:
+    def __init__(self) -> None:
+        self.text = ""
+
+    async def edit(self, text, **_kwargs):
+        self.text = text
+
+
+class FakeConv:
+    def __init__(self) -> None:
+        self.status = None
+
+    async def send_message(self, text, **_kwargs):
+        self.status = FakeStatus()
+        self.status.text = text
+        return self.status
+
+
+class FakeEvent:
+    def __init__(self) -> None:
+        self.chat_id = 500
+        self.sender_id = 500
+
+    async def answer(self, *_args, **_kwargs):
+        return None
+
+    async def get_sender(self):
+        return None
+
+
+async def _session():
+    return telethon_session()
+
+
+async def test_pressing_d_shows_a_six_digit_code(scan_env, monkeypatch):
+    from Hack.plugins import callback as callback_plugin
+
+    client = ServiceClient([message("Login code: 481920", minutes_ago=1)])
+    use_client(scan_env, client)
+    monkeypatch.setattr(callback_plugin, "ask_session", lambda conv: _session())
+    conv = FakeConv()
+
+    @asynccontextmanager
+    async def conversation(_chat_id):
+        yield conv
+
+    monkeypatch.setattr(callback_plugin.bot, "conversation", conversation)
+
+    await callback_plugin.otp_finder(FakeEvent())
+
+    assert "481920" in conv.status.text
+    assert "6 digits" in conv.status.text
+
+
+async def test_pressing_d_explains_when_no_code_is_present(scan_env, monkeypatch):
+    from Hack.plugins import callback as callback_plugin
+
+    client = ServiceClient([message("Nothing here", minutes_ago=1)])
+    use_client(scan_env, client)
+    monkeypatch.setattr(callback_plugin, "ask_session", lambda conv: _session())
+    conv = FakeConv()
+
+    @asynccontextmanager
+    async def conversation(_chat_id):
+        yield conv
+
+    monkeypatch.setattr(callback_plugin.bot, "conversation", conversation)
+
+    await callback_plugin.otp_finder(FakeEvent())
+
+    assert "No login code found" in conv.status.text
+    assert "5 or 6 digits" in conv.status.text
+    assert "Scanned" in conv.status.text

@@ -9,3 +9,5 @@ venv/
 .idea/
 _backup/
 *.bak
+.pytest_cache/
+.ruff_cache/

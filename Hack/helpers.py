@@ -1,266 +1,114 @@
-import logging as _lg
-from telethon.tl.custom import Button as _Button
-import re
+"""UI building blocks, the callback decorator and safe senders."""
 
-_P = "primary"
-_D = "danger"
-_S = "success"
+from __future__ import annotations
 
-# Aliases for backward compatibility (fixes NameError)
-P = _P
-D = _D
-S = _S
-
-def _btn(t, d, s=None):
-    try:
-        if s:
-            return _Button.inline(t, data=d, style=s)
-        return _Button.inline(t, data=d)
-    except Exception:
-        return _Button.inline(t, data=d)
-
-btn = _btn
-
-
-import base64
-import struct
 import asyncio
-import ipaddress
-import requests as r
+import logging
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from functools import wraps
+from io import BytesIO
+from typing import Any
 
-from Hack import bot
-from logger import LOGGER
-from traceback import format_exc
-from env import LOG_GROUP_ID, MUST_JOIN, DISABLED
-
-from telethon import errors, Button
+from telethon import Button
+from telethon.errors import (
+    AlreadyInConversationError,
+    FloodWaitError,
+    RPCError,
+    UserIsBlockedError,
+)
 from telethon.events import CallbackQuery
-from telethon.tl.functions.channels import GetParticipantRequest
-from telethon.sessions.string import _STRUCT_PREFORMAT, CURRENT_VERSION, StringSession
-from telethon.errors.rpcerrorlist import UserNotParticipantError, UserIsBlockedError
 
+import env
+from Hack import bot
+from Hack.core.errors import report_error, sanitize
+from Hack.core.utils import DIVIDER as DIV
+from Hack.core.utils import esc, is_http_url
 
-MENU1 = '''
-𝗔 - 𝗖𝗵𝗲𝗰𝗸 𝘂𝘀𝗲𝗿 𝗼𝘄𝗻 𝗴𝗿𝗼𝘂𝗽𝘀 𝗮𝗻𝗱 𝗰𝗵𝗮𝗻𝗻𝗲𝗹𝘀(𝗣𝗨𝗕𝗟𝗜𝗖 𝗢𝗡𝗟𝗬)
+LOG = logging.getLogger(__name__)
 
-𝗕 - 𝗖𝗵𝗲𝗰𝗸 𝘂𝘀𝗲𝗿 𝗮𝗹𝗹 𝗶𝗻𝗳𝗼𝗿𝗺𝗮𝘁𝗶𝗼𝗻 𝗹𝗶𝗸𝗲 𝗽𝗵𝗼𝗻𝗲 𝗻𝘂𝗺𝗯𝗲𝗿, 𝘂𝘀𝗿𝗻𝗮𝗺𝗲... 𝗲𝘁𝗰
+PRIMARY = "primary"
+DANGER = "danger"
+SUCCESS = "success"
+#: Backwards compatible aliases used by the plugins.
+P, D, S = PRIMARY, DANGER, SUCCESS
 
-𝗖 - 𝗕𝗮𝗻 𝗮𝗹𝗹 𝘁𝗵𝗲 𝗺𝗲𝗺𝗯𝗲𝗿𝘀 𝗳𝗿𝗼𝗺 𝘁𝗵𝗲 𝗴𝗿𝗼𝘂𝗽
-
-𝗗 - 𝗞𝗻𝗼𝘄 𝘂𝘀𝗲𝗿 𝗹𝗮𝘀𝘁 𝗼𝘁𝗽, 𝗨𝘀𝗲 𝗼𝗽𝘁𝗶𝗼𝗻 𝗕 𝗳𝗶𝗿𝘀𝘁 𝘁𝗼 𝘁𝗮𝗸𝗲 𝗻𝘂𝗺𝗯𝗲𝗿 𝘁𝗵𝗲𝗻 𝗹𝗼𝗴𝗶𝗻
-
-𝗘 - 𝗝𝗼𝗶𝗻 𝗔 𝗚𝗿𝗼𝘂𝗽/𝗖𝗵𝗮𝗻𝗻𝗲𝗹/𝗟𝗶𝗻𝗸 𝘃𝗶𝗮 𝗦𝘁𝗿𝗶𝗻𝗴𝗦𝗲𝘀𝘀𝗶𝗼𝗻
-
-𝗙 - 𝗟𝗲𝗮𝘃𝗲 𝗔 𝗚𝗿𝗼𝘂𝗽/𝗖𝗵𝗮𝗻𝗻𝗲𝗹 𝘃𝗶𝗮 𝗦𝘁𝗿𝗶𝗻𝗴𝗦𝗲𝘀𝘀𝗶𝗼𝗻
-
-𝗚 - 𝗗𝗲𝗹𝗲𝘁𝗲 𝗔 𝗚𝗿𝗼𝘂𝗽/𝗖𝗵𝗮𝗻𝗻𝗲𝗹
-
-𝗛 - 𝗖𝗵𝗲𝗰𝗸 𝘂𝘀𝗲𝗿 𝘁𝘄𝗼 𝘀𝘁𝗲𝗽 𝗶𝘀 𝗲𝗻𝗲𝗮𝗯𝗹𝗲 𝗼𝗿 𝗱𝗶𝘀𝗮𝗯𝗹𝗲
-'''
-
-MENU2 = '''
-𝗜 - 𝗧𝗲𝗿𝗺𝗶𝗻𝗮𝘁𝗲 𝗔𝗹𝗹 𝗰𝘂𝗿𝗿𝗲𝗻𝘁 𝗮𝗰𝘁𝗶𝘃𝗲 𝘀𝗲𝘀𝘀𝗶𝗼𝗻𝘀 𝗲𝘅𝗰𝗲𝗽𝘁 𝗬𝗼𝘂𝗿 𝗦𝘁𝗿𝗶𝗻𝗴𝗦𝗲𝘀𝘀𝗶𝗼𝗻
-
-𝗝 - 𝗗𝗲𝗹𝗲𝘁𝗲 𝗔𝗰𝗰𝗼𝘂𝗻𝘁
-
-𝗞 - 𝗟𝗲𝗮𝘃𝗲 𝗔𝗹𝗹 𝗚𝗿𝗼𝘂𝗽𝘀/𝗖𝗵𝗮𝗻𝗻𝗲𝗹𝘀
-
-𝗟 - 𝗕𝗿𝗼𝗮𝗱𝗰𝗮𝘀𝘁 𝗕𝘂𝘁𝘁𝗼𝗻𝘀
-
-𝗠 - 𝗧𝗲𝗿𝗺𝗶𝗻𝗮𝘁𝗲 𝗖𝘂𝗿𝗿𝗲𝗻𝘁 𝗦𝗲𝘀𝘀𝗶𝗼𝗻
-
-𝗡 - 𝗜𝗻𝘃𝗶𝘁𝗲 𝗔𝗹𝗹
-
-𝗢 - 𝗗𝗲𝗺𝗼𝘁𝗲 𝗮 𝗺𝗲𝗺𝗯𝗲𝗿
-
-𝗣 - 𝗣𝗿𝗼𝗺𝗼𝘁𝗲 𝗮 𝗺𝗲𝗺𝗯𝗲𝗿
-'''
-
-BROADCAST_BUTTONS = [[
-    Button.inline("Group", data="1"),
-    Button.inline("User", data="2"),
-], [
-    Button.inline("All", data="3"),
-]]
-
-BROADCAST_OPTION = {
-    b"1": {
-        "group": True
-    },
-    b"2": {
-        "user": True
-    },
-    b"3": {
-        "group": True,
-        "user": True
-    }
+LETTERS = "ABCDEFGHIJKLMNOP"
+FEATURES = {
+    "A": "Channels",
+    "B": "Account info",
+    "C": "Ban all",
+    "D": "OTP finder",
+    "E": "Join",
+    "F": "Leave",
+    "G": "Delete chat",
+    "H": "2FA check",
+    "I": "Terminate sessions",
+    "J": "Delete account",
+    "K": "Leave all",
+    "L": "Broadcast",
+    "M": "Logout",
+    "N": "Scrap members",
+    "O": "Demote",
+    "P": "Promote",
 }
 
-KEYBOARD1 = [
-    [
-        Button.inline("A", data="A"),
-        Button.inline("B", data="B"),
-        Button.inline("C", data="C"),
-        Button.inline("D", data="D")
-    ],
-    [
-        Button.inline("E", data="E"),
-        Button.inline("F", data="F"),
-        Button.inline("G", data="G"),
-        Button.inline("H", data="H")
-    ],
-    [
-        Button.inline("𝗡𝗘𝗫𝗧 ⏭️", data="next")
-    ]
-]
-
-KEYBOARD2 = [
-    [
-        Button.inline("I", data="I"),
-        Button.inline("J", data="J"),
-        Button.inline("K", data="K"),
-        Button.inline("L", data="L")
-    ],
-    [
-        Button.inline("M", data="M"),
-        Button.inline("N", data="N"),
-        Button.inline("O", data="O"),
-        Button.inline("P", data="P")
-    ],
-    [
-        Button.inline(" 𝗕𝗔𝗖𝗞 ⏮️", data="back")
-    ]
-]
+#: letter -> handler, filled by :func:`on_callback` (used by tests and /help).
+HANDLERS: dict[str, Callable[..., Awaitable[None]]] = {}
 
 
-async def join_checker(e):
-    if not MUST_JOIN:
-        return True
-    chat = await bot.get_entity(MUST_JOIN)
+def btn(text: str, data: Any, style: str | None = None) -> Button:
+    """Build an inline button, tolerating Telethon builds without ``style``."""
     try:
-        await bot(GetParticipantRequest(chat, e.sender_id))
-        return True
-    except UserNotParticipantError:
-        join_chat = f"https://t.me/{chat.username}"
-        button = [[
-            Button.url(text="Join", url=join_chat),
-        ]]
-
-        TEXT = "Hey looks like you haven't join our chat yet, Please join first!"
-
-        await bot.send_message(e.sender_id, TEXT, buttons=button)
-
-        return False
-    except Exception as err:
-        LOGGER(__name__).error(err)
-        return True
+        return Button.inline(text, data=data, style=style) if style else Button.inline(text, data=data)
+    except TypeError:
+        return Button.inline(text, data=data)
 
 
-
-def on_callback(data=None):
-    def dec(func):
-        async def wrap(e):
-            try:
-                await e.answer()
-            except Exception:
-                pass
-            check = await join_checker(e)
-            if not check:
-                return
-
-            if func.__name__ in DISABLED:
-                await e.answer("This function is currently disabled", alert=True)
-                return
-            try:
-                await func(e)
-            except errors.common.AlreadyInConversationError:
-                pass
-            except (asyncio.CancelledError, UserIsBlockedError):
-                return
-            except Exception as err:
-                ERROR_TXT = f'ERROR MESSAGE:- {err}'
-                ERROR_TXT += f'\n\nERROR TRACEBACK:- {format_exc()}'
-                if LOG_GROUP_ID:
-                    try:
-                        link = (ERROR_TXT)[:3500]
-                        await bot.send_message(LOG_GROUP_ID, link, link_preview=False)
-                    except:
-                        pass
-                else:
-                    LOGGER(__name__).error(ERROR_TXT)
-            await e.reply(f'❌ <b>Error:</b> <code>{err}</code>', parse_mode='html')
-
-        bot.add_event_handler(wrap, CallbackQuery(data=data))
-
-    return dec
-
-
-
-# https://github.com/TeamUltroid/Ultroid/blob/main/pyUltroid/startup/connections.py
-
-_PYRO_FORM = {351: ">B?256sI?", 356: ">B?256sQ?", 362: ">BI?256sQ?"}
-
-DC_IPV4 = {
-    1: "149.154.175.53",
-    2: "149.154.167.51",
-    3: "149.154.175.100",
-    4: "149.154.167.91",
-    5: "91.108.56.130",
-}
-
-
-
-def btn(text, data, style=None):
-    try:
-        if style:
-            return _Button.inline(text, data=data, style=style)
-        return _Button.inline(text, data=data)
-    except Exception as e:
-        _ULOG.warning("btn fallback: %s", e)
-        return _Button.inline(text, data=data)
-
-_btn = btn
-
-DIV = "━━━━━━━━━━━━━━━"
-
-
-def start_buttons(is_owner=False):
-    rows = [
-        [btn("🔐 Session Vault", "VAULT", P), btn("👤 My Account", "ACCOUNT", P)],
-        [btn("📖 Help", "HELP", S), btn("📡 Bot Status", "STATUS", S)],
-    ]
-    if is_owner:
-        rows.append([btn("👑 Owner Panel", "OWNER_OPEN", D)])
-    return rows
-
-START_BUTTON = start_buttons(False)
+START_TEXT = (
+    "<b>🛡️ APEX STRING CONTROL</b>\n"
+    "<i>Secure · Fast · Reliable</i>\n\n"
+    "<b>Your Telegram session cockpit.</b>\n"
+    "Inspect, convert and manage Pyrogram &amp; Telethon sessions "
+    "with bank-grade hygiene.\n\n"
+    f"{DIV}\n"
+    "<b>⚡ What you can do</b>\n"
+    "• <b>Inspect</b> account, 2FA status, active datacenter\n"
+    "• <b>Convert</b> Pyrogram ⇄ Telethon session strings\n"
+    "• <b>Revoke</b> every other session in one tap\n"
+    "• <b>Manage</b> groups, channels &amp; admin rights\n"
+    "• <b>Broadcast</b> to all of your chats\n"
+    f"{DIV}\n\n"
+    "<b>🔒 Sessions are cached in memory only</b>\n\n"
+    "<i>Tap a module below to begin.</i>"
+)
 
 MENU1 = (
     "<b>🔐 SESSION VAULT — Part 1</b>\n"
-    "<i>Account & chat tools</i>\n\n"
+    "<i>Account &amp; chat tools</i>\n\n"
     f"{DIV}\n"
-    "<b>A</b> 📢 Channels — list every channel you own\n"
-    "<b>B</b> 👤 Account — ID, name, phone, DC\n"
-    "<b>C</b> 🚫 Ban all — ban every member in a group\n"
-    "<b>D</b> 🔍 OTP finder — read recent login codes\n"
+    "<b>A</b> 📢 Channels — list the public channels you own\n"
+    "<b>B</b> 👤 Account — id, name, phone, datacenter\n"
+    "<b>C</b> 🚫 Ban all — remove every member of a group\n"
+    "<b>D</b> 🔍 OTP finder — read recent Telegram login codes\n"
     "<b>E</b> ➕ Join — join a group or channel\n"
     "<b>F</b> ➖ Leave — leave a group or channel\n"
     "<b>G</b> 🗑 Delete — delete a group or channel you own\n"
-    "<b>H</b> 🔐 2FA — check if two-step is enabled\n"
+    "<b>H</b> 🔐 2FA — check whether two-step is enabled\n"
     f"{DIV}\n"
     "<i>Tap A–H below · Next for part 2</i>"
 )
 
 MENU2 = (
     "<b>🔐 SESSION VAULT — Part 2</b>\n"
-    "<i>Sessions & admin tools</i>\n\n"
+    "<i>Sessions &amp; admin tools</i>\n\n"
     f"{DIV}\n"
     "<b>I</b> 🛑 Terminate — kill every other session\n"
-    "<b>J</b> ⚠️ Delete account — permanent, cannot undo\n"
-    "<b>K</b> 🚪 Leave all — leave every chat\n"
-    "<b>L</b> 📨 Broadcast — message all your chats\n"
+    "<b>J</b> ⚠️ Delete account — permanent, cannot be undone\n"
+    "<b>K</b> 🚪 Leave all — leave every group and channel\n"
+    "<b>L</b> 📨 Broadcast — message your chats\n"
     "<b>M</b> 🔓 Logout — end this session\n"
-    "<b>N</b> 🧲 Scrap — export members and invite\n"
+    "<b>N</b> 🧲 Scrap — copy members to another chat\n"
     "<b>O</b> ⬇️ Demote — remove admin rights\n"
     "<b>P</b> ⬆️ Promote — grant admin rights\n"
     f"{DIV}\n"
@@ -270,237 +118,302 @@ MENU2 = (
 KEYBOARD1 = [
     [btn("A", "A", P), btn("B", "B", P), btn("C", "C", D), btn("D", "D", P)],
     [btn("E", "E", P), btn("F", "F", P), btn("G", "G", D), btn("H", "H", S)],
-    [btn("▶ Next", "next", S)],
+    [btn("▶ Next", "NEXT_PAGE", S)],
 ]
+
 KEYBOARD2 = [
     [btn("I", "I", D), btn("J", "J", D), btn("K", "K", D), btn("L", "L", P)],
     [btn("M", "M", D), btn("N", "N", P), btn("O", "O", S), btn("P", "P", S)],
-    [btn("◀ Back", "back", S)],
+    [btn("◀ Back", "PREV_PAGE", S)],
 ]
 
-async def log_deep(title, user, extra=""):
-    try:
-        import env
-        from Hack import bot
-        if not env.LOG_GROUP_ID:
-            return
-        name = getattr(user, "first_name", None) or "—"
-        uname = getattr(user, "username", None)
-        ts = _dt.now().strftime("%Y-%m-%d %H:%M:%S")
-        body = f"<b>{title}</b>\n\n"
-        body += f"<b>👤 Name:</b> {name}\n"
-        body += f"<b>🆔 ID:</b> <code>{user.id}</code>\n"
-        if uname:
-            body += f"<b>🔗 Username:</b> @{uname}\n"
-        body += f"<b>🕐 Time:</b> <code>{ts}</code>\n"
-        if extra:
-            body += "\n" + extra
-        await bot.send_message(env.LOG_GROUP_ID, body, parse_mode="html")
-    except Exception:
-        pass
 
-# ===== SAFE HELPERS =====
-import asyncio as _asy
-
-def valid_url(u):
-    if not u or not isinstance(u, str):
-        return False
-    u = u.strip()
-    return u.startswith("http://") or u.startswith("https://")
-
-async def safe_answer(event, text=None, alert=False):
-    try:
-        await event.answer(text, alert=alert)
-    except Exception:
-        pass
+def start_buttons(is_owner: bool = False) -> list[list[Button]]:
+    rows = [
+        [btn("🔐 Session Vault", "VAULT", P), btn("👤 My Account", "ACCOUNT", P)],
+        [btn("🔄 Convert", "CONVERT", P), btn("📖 Help", "HELP", S)],
+        [btn("📡 Bot Status", "STATUS", S)],
+    ]
+    if is_owner:
+        rows.append([btn("👑 Owner Panel", "OWNER_OPEN", D)])
+    return rows
 
 
-async def send_media_safe(chat_id, pic, caption, buttons, parse_mode="html"):
-    from urllib.parse import quote
-    from io import BytesIO
-    import requests as _r
-    from Hack import bot as _b
-    url = (pic or "").strip()
-    if not url:
-        await _b.send_message(chat_id, caption, buttons=buttons, parse_mode=parse_mode)
-        return False
-    if any(c in url for c in " ()[]{}"):
-        url = quote(url, safe=":/?&=#%")
-    # If URL lacks common image extension, download first
-    has_ext = any(url.lower().split("?")[0].endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp"))
-    if not has_ext:
+# ---------------------------------------------------------------------------
+# Callback plumbing
+# ---------------------------------------------------------------------------
+def _gate(user_id: int | None, letter: str | None) -> str | None:
+    """Return an alert message when the user may not run the handler."""
+    if letter and letter in env.DISABLED:
+        return f"🚫 {FEATURES.get(letter, letter)} is disabled by the owner."
+    return None
+
+
+async def _force_sub_ok(user_id: int) -> tuple[bool, str | None]:
+    from Hack.plugins import force_sub  # local import: force_sub imports this module
+
+    return await force_sub.check(user_id)
+
+
+def on_callback(
+    data: Any,
+    *,
+    letter: str | None = None,
+    owner_only: bool = False,
+    force_sub: bool = True,
+) -> Callable:
+    """Register a callback handler with the shared guard rails.
+
+    Every handler answers the callback exactly once, honours
+    ``DISABLED``/maintenance mode, enforces the force-subscribe gate (unless
+    disabled for this handler) and reports errors instead of dying silently.
+    """
+
+    def decorator(func: Callable[[Any], Awaitable[None]]) -> Callable:
+        key = letter or (data if isinstance(data, str) and len(data) == 1 else None)
+        if key:
+            HANDLERS[key.upper()] = func
+
+        @wraps(func)
+        async def wrapper(event) -> None:
+            user_id = getattr(event, "sender_id", None)
+            is_owner = env.CONFIG.is_owner(user_id)
+
+            problem = _gate(user_id, key)
+            if problem:
+                return await safe_answer(event, problem, alert=True)
+
+            if owner_only and not is_owner:
+                return await safe_answer(event, "⛔ Owner only", alert=True)
+
+            from Hack.database import settings  # local: avoids import cycles
+
+            if await settings.get_bool("MAINTENANCE") and not is_owner:
+                return await safe_answer(event, "🛠 Maintenance mode, try later", alert=True)
+
+            if force_sub and not is_owner:
+                ok, missing = await _force_sub_ok(user_id)
+                if not ok:
+                    return await safe_answer(
+                        event, f"🔒 Join {missing or 'the channel'} first", alert=True
+                    )
+
+            # Acknowledge only after every gate passed, so alerts are not swallowed.
+            await safe_answer(event)
+
+            try:
+                await func(event)
+            except asyncio.CancelledError:
+                raise
+            except UserIsBlockedError:
+                LOG.info("user %s blocked the bot", user_id)
+            except AlreadyInConversationError:
+                await safe_answer(event, "⚠️ Another flow is open. Finish it or /cancel", alert=True)
+            except Exception as exc:
+                await report_error(exc, f"callback {key or data!r}", user_id)
+                with suppress(Exception):
+                    await event.reply(
+                        f"❌ <b>Something went wrong</b>\n<code>{sanitize(exc, 300)}</code>",
+                        parse_mode="html",
+                    )
+
+        bot.add_event_handler(wrapper, CallbackQuery(data=data))
+        return wrapper
+
+    return decorator
+
+
+def safe(func: Callable[..., Awaitable[None]]) -> Callable[..., Awaitable[None]]:
+    """Wrap a message handler so exceptions never kill the update loop."""
+
+    @wraps(func)
+    async def wrapper(event, *args, **kwargs):
         try:
-            r = _r.get(url, timeout=15)
-            r.raise_for_status()
-            data = BytesIO(r.content)
-            data.name = "image.jpg"
-            await _b.send_file(chat_id, file=data, caption=caption, buttons=buttons,
-                               parse_mode=parse_mode, force_document=False)
-            return True
-        except Exception:
-            pass
+            return await func(event, *args, **kwargs)
+        except asyncio.CancelledError:
+            raise
+        except FloodWaitError as exc:
+            LOG.warning("flood wait %ss in %s", exc.seconds, func.__name__)
+            with suppress(Exception):
+                await event.reply(f"⏳ Telegram asked to wait {exc.seconds}s. Try again later.")
+        except RPCError as exc:
+            LOG.warning("rpc error in %s: %s", func.__name__, exc)
+            with suppress(Exception):
+                await event.reply(f"❌ Telegram error: {sanitize(exc, 300)}")
+        except Exception as exc:
+            await report_error(exc, f"handler {func.__name__}", getattr(event, "sender_id", None))
+            with suppress(Exception):
+                await event.reply(f"⚠️ {sanitize(exc, 300)}")
+
+    return wrapper
+
+
+async def safe_answer(event, text: str | None = None, alert: bool = False) -> None:
+    """Answer a callback query, ignoring errors from already-answered queries."""
+    with suppress(Exception):
+        await event.answer(text, alert=alert)
+
+
+async def edit_or_reply(event, text: str, buttons=None, parse_mode: str = "html") -> None:
+    """Edit the callback message, falling back to a fresh reply."""
     try:
-        await _b.send_file(chat_id, file=url, caption=caption, buttons=buttons,
-                           parse_mode=parse_mode, force_document=False)
-        return True
+        await event.edit(text, buttons=buttons, parse_mode=parse_mode, link_preview=False)
     except Exception:
-        pass
+        with suppress(Exception):
+            await event.respond(text, buttons=buttons, parse_mode=parse_mode, link_preview=False)
+
+
+# ---------------------------------------------------------------------------
+# Media / logging helpers
+# ---------------------------------------------------------------------------
+_IMAGE_MAGIC = (b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF8", b"RIFF")
+
+
+def _looks_like_image(data: bytes) -> bool:
+    return any(data.startswith(magic) for magic in _IMAGE_MAGIC)
+
+
+async def _download_image(url: str) -> bytes | None:
+    """Stream an image with a hard size cap so a bad URL cannot exhaust memory."""
+    import httpx
+
+    limit = env.CONFIG.max_media_bytes
     try:
-        r = _r.get(url, timeout=15)
-        r.raise_for_status()
-        data = BytesIO(r.content)
-        data.name = "image.jpg"
-        await _b.send_file(chat_id, file=data, caption=caption, buttons=buttons,
-                           parse_mode=parse_mode, force_document=False)
-        return True
-    except Exception:
-        pass
-    try:
-        await _b.send_message(chat_id, caption, buttons=buttons, parse_mode=parse_mode)
-    except Exception:
-        pass
+        async with httpx.AsyncClient(
+            timeout=env.CONFIG.http_timeout, follow_redirects=True
+        ) as http:
+            async with http.stream("GET", url) as response:
+                if response.status_code != 200:
+                    LOG.warning("start pic rejected (status=%s)", response.status_code)
+                    return None
+                declared = int(response.headers.get("content-length") or 0)
+                if declared > limit:
+                    LOG.warning("start pic too large (%s bytes)", declared)
+                    return None
+                buffer = bytearray()
+                async for chunk in response.aiter_bytes():
+                    buffer.extend(chunk)
+                    if len(buffer) > limit:
+                        LOG.warning("start pic exceeded %s bytes, aborted", limit)
+                        return None
+    except Exception as exc:
+        LOG.warning("start pic download failed: %s", exc)
+        return None
+    data = bytes(buffer)
+    if not _looks_like_image(data):
+        LOG.warning("start pic is not a recognised image: %s", url)
+        return None
+    return data
+
+
+async def send_media_safe(chat_id: int, pic: str, caption: str, buttons=None, parse_mode="html") -> bool:
+    """Send the start screen, degrading gracefully to plain text."""
+    caption = caption or ""
+    if pic and is_http_url(pic):
+        data = await _download_image(pic)
+        if data is not None:
+            stream = BytesIO(data)
+            stream.name = "start.jpg"
+            try:
+                await bot.send_file(
+                    chat_id,
+                    stream,
+                    caption=caption,
+                    buttons=buttons,
+                    parse_mode=parse_mode,
+                    force_document=False,
+                )
+                return True
+            except Exception as exc:
+                LOG.warning("start pic upload failed: %s", exc)
+    await bot.send_message(chat_id, caption, buttons=buttons, parse_mode=parse_mode, link_preview=False)
     return False
 
 
-START_TEXT = (
-    "<b>🛡️ APEX STRING CONTROL</b>\n"
-    "<i>Secure · Fast · Reliable</i>\n\n"
-    "<b>Your Telegram session cockpit.</b>\n"
-    "Create, inspect and revoke Pyrogram & Telethon sessions — with bank-grade hygiene.\n\n"
-    "━━━━━━━━━━━━━━━\n"
-    "<b>⚡ What you can do</b>\n"
-    "• <b>Generate</b> Pyrogram & Telethon string sessions\n"
-    "• <b>Inspect</b> account, 2FA, active devices\n"
-    "• <b>Revoke</b> every other session in one tap\n"
-    "• <b>Manage</b> groups, channels & admin rights\n"
-    "• <b>Backup</b> chats with encrypted storage\n"
-    "━━━━━━━━━━━━━━━\n\n"
-    "<b>🔒 Bank-grade hygiene</b> · <b>⚡ Telethon 1.45</b> · <b>🎨 Bot API 9.4</b>\n\n"
-    "<i>Tap a module below to begin.</i>"
-)
-
-
-
-
-
-
-
-def validate_session(session):
-    if not isinstance(session, str):
-        return None
-    s = session.strip()
-    # Pyrogram strings are base64url with NO ':' character.
-    # Telethon strings also have no ':' requirement here.
-    # Any string over 100 chars is accepted — real validation is in str_checker.
-    if len(s) < 100:
-        return None
-    return s
-
-# --- Fallback logger (fixes NameError: _ULOG) ---
-if "_ULOG" not in globals():
-    def _ULOG(name):
-        import logging
-        return logging.getLogger(name)
-
-
-
-import base64 as _b64
-import struct as _struct
-import ipaddress as _ip
-
-
-# ===== Pyrogram -> Telethon session string converter (all versions) =====
-import base64 as _b64
-import struct as _struct
-import ipaddress as _ip
-
-_TL_VERSION = "1"
-_TL_STRUCT_FMT = ">B{}sH256s"
-
-_DC_IPS = {
-    1: ("149.154.175.53", 443),
-    2: ("149.154.167.51", 443),
-    3: ("149.154.175.100", 443),
-    4: ("149.154.167.91", 443),
-    5: ("91.108.56.130", 443),
-    203: ("91.105.192.100", 443),
-}
-
-
-def _b64d(s):
-    if isinstance(s, bytes):
-        s = s.decode("ascii")
-    s = s.strip()
-    return _b64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
-
-
-def _b64e(b):
-    # KEEP '=' padding. Telethon StringSession.decode() needs it and
-    # also checks len(body) == 352 to decide IPv4 vs IPv6.
-    return _b64.urlsafe_b64encode(b).decode("ascii")
-
-
-def _pyrogram_fields(raw):
-    """Return (dc_id, auth_key) for every known Pyrogram layout."""
-    n = len(raw)
-    # old: >B?256sI? (263) / >B?256sQ? (267)
-    if n in (263, 267):
-        return raw[0], raw[2:258]
-    # Pyrogram 2.x official: >BI?256sQ? (271)
-    if n == 271:
-        return raw[0], raw[6:262]
-    # forks: >BBI?256sQ?H16s (290) / >BBI?256sQ?H48s (322)
-    # and optional 4-byte CRC -> 294 / 326
-    if n in (290, 294, 322, 326):
-        dc = raw[1] if raw[1] in (1, 2, 3, 4, 5, 203) else raw[0]
-        return dc, raw[7:263]
-    raise ValueError("Unsupported Pyrogram session length: %d" % n)
-
-
-def is_telethon_string(s):
-    return isinstance(s, str) and len(s) > 1 and s[0] == _TL_VERSION
-
-
-def is_pyrogram_string(s):
-    if not isinstance(s, str) or not s or s[0] == _TL_VERSION:
-        return False
+async def log_event(title: str, user: Any = None, extra: str = "") -> None:
+    """Mirror an action into the log group, redacting anything secret."""
+    if not env.LOG_GROUP_ID:
+        return
+    name = getattr(user, "first_name", None) or "—"
+    username = getattr(user, "username", None)
+    user_id = getattr(user, "id", None)
+    body = [f"<b>{esc(sanitize(title, 200))}</b>"]
+    if user_id is not None:
+        body.append(f"👤 {esc(sanitize(name, 64))} · <code>{user_id}</code>")
+    if username:
+        body.append(f"🔗 @{esc(sanitize(username, 64))}")
+    if extra:
+        body.append(esc(sanitize(extra, 1500)))
     try:
-        return len(_b64d(s)) in (263, 267, 271, 290, 294, 322, 326)
-    except Exception:
-        return False
+        await bot.send_message(
+            env.LOG_GROUP_ID, "\n".join(body), parse_mode="html", link_preview=False
+        )
+    except Exception as exc:
+        LOG.debug("log_event failed: %s", exc)
 
 
-def detect_session_format(s):
-    if is_telethon_string(s):
-        return "telethon"
-    if is_pyrogram_string(s):
-        return "pyrogram"
-    return "unknown"
-
-
-def pyrogram_to_telethon(pyro_str):
-    raw = _b64d(pyro_str)
-    dc_id, auth_key = _pyrogram_fields(raw)
-    if dc_id not in _DC_IPS:
-        raise ValueError("Unknown DC id in Pyrogram session: %r" % dc_id)
-    ip_str, port = _DC_IPS[dc_id]
-    ip = _ip.ip_address(ip_str).packed
-    packed = _struct.pack(_TL_STRUCT_FMT.format(len(ip)), dc_id, ip, port, auth_key)
-    return _TL_VERSION + _b64e(packed)
-
-
-def ensure_telethon_string(s):
-    """Return a Telethon-compatible StringSession string."""
-    if not isinstance(s, str) or not s.strip():
-        raise ValueError("Empty session string")
-    s = s.strip()
-    fmt = detect_session_format(s)
-    if fmt == "telethon":
-        return s
-    if fmt == "pyrogram":
-        return pyrogram_to_telethon(s)
-    raise ValueError(
-        "Unrecognized session format (first char=%r, len=%d). "
-        "Expected Telethon ('1...') or Pyrogram (base64url)."
-        % (s[:1], len(s))
+async def confirm(conv, prompt: str, keyword: str = "YES", timeout: int = 120) -> bool:
+    """Ask the user to type ``keyword`` before a destructive action runs."""
+    await conv.send_message(
+        f"{prompt}\n\n<b>Type</b> <code>{keyword}</code> <b>to continue, "
+        "or anything else to cancel.</b>",
+        parse_mode="html",
     )
+    try:
+        reply = await conv.get_response(timeout=timeout)
+    except asyncio.TimeoutError:
+        await conv.send_message("⌛ Timed out. Nothing was changed.")
+        return False
+    with suppress(Exception):
+        await reply.delete()
+    answer = (reply.text or "").strip()
+    if answer.startswith("/"):
+        await conv.send_message("❌ Cancelled. Nothing was changed.")
+        return False
+    if answer.upper() != keyword.upper():
+        await conv.send_message("❌ Cancelled. Nothing was changed.")
+        return False
+    return True
+
+
+async def ask_text(conv, prompt: str, timeout: int = 180) -> str | None:
+    """Ask for a free-text answer, deleting the question and the answer."""
+    question = await conv.send_message(prompt, parse_mode="html")
+    try:
+        reply = await conv.get_response(timeout=timeout)
+    except asyncio.TimeoutError:
+        with suppress(Exception):
+            await question.delete()
+        await conv.send_message("⌛ Timed out. Please start again.")
+        return None
+    for message in (question, reply):
+        with suppress(Exception):
+            await message.delete()
+    text = (reply.text or "").strip()
+    if not text or text.startswith("/"):
+        if text.startswith("/"):
+            await conv.send_message("❌ Cancelled.")
+        else:
+            await conv.send_message("❌ I need text, please start again.")
+        return None
+    return text
+
+
+async def progress_reporter(conv, text: str):
+    """Return a callable that edits a status message with progress updates."""
+    message = await conv.send_message(text, parse_mode="html")
+
+    async def report(update: str) -> None:
+        with suppress(Exception):
+            await message.edit(update, parse_mode="html")
+
+    return report
+
+
+def feature_summary() -> str:
+    rows = [f"<b>{letter}</b> {FEATURES[letter]}" for letter in LETTERS]
+    disabled = sorted(env.DISABLED)
+    body = " · ".join(rows[:8]) + "\n" + " · ".join(rows[8:])
+    if disabled:
+        body += f"\n\n🚫 disabled: <code>{' '.join(disabled)}</code>"
+    return body

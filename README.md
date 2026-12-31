@@ -1,17 +1,160 @@
-# 🛡️ APEX STRING CONTROL
-**Secure • Fast • Reliable**
+# 🛡️ Apex String Control
 
-[![Deploy](https://www.herokucdn.com/deploy/button.svg)](https://www.heroku.com/deploy?template=https://github.com/oyevipthoma88/String_control)
+**Inspect, convert and manage Telegram sessions from one bot.**
 
-Apex session controller — Bot API 9.4 coloured buttons.
+[![CI](https://github.com/oyevipthoma88/String_control/actions/workflows/ci.yml/badge.svg)](https://github.com/oyevipthoma88/String_control/actions/workflows/ci.yml)
+[![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](pyproject.toml)
+[![Tests](https://img.shields.io/badge/tests-188%20passing-brightgreen.svg)](tests)
 
-## Keys
-A Channels | B Info | C Ban | D OTP
-E Join | F Leave | G Delete | H 2FA
-I Terminate | J Delete-account | K Leave-all | L Broadcast
-M Logout | N Scrap | O Demote | P Promote
+A Telegram bot that takes a **Telethon** (`1…`) or **Pyrogram** (base64url) string
+session and runs account tools against it: account inspection, session revocation,
+chat management and broadcasts.
 
-## Run
+Sessions are parsed in-process, cached in memory with a TTL, never written to disk
+and never echoed back in logs.
+
+## Features
+
+| Key | Action |
+| --- | --- |
+| **A** | 📢 Channels — public channels the account owns |
+| **B** | 👤 Account — id, name, phone, datacenter, premium |
+| **C** | 🚫 Ban all — remove every non-admin member of a group |
+| **D** | 🔍 OTP finder — recent 5 and 6 digit Telegram login codes |
+| **E** | ➕ Join — group, channel or invite link |
+| **F** | ➖ Leave — leave a chat |
+| **G** | 🗑 Delete — delete a group/channel you own |
+| **H** | 🔐 2FA — is two-step enabled, and its hint |
+| **I** | 🛑 Terminate — log out every other session |
+| **J** | ☠️ Delete account — permanent, double confirmation |
+| **K** | 🚪 Leave all — leave every group and channel |
+| **L** | 📨 Broadcast — message your groups/users/everything |
+| **M** | 🔓 Logout — end the current session |
+| **N** | 🧲 Scrap — copy members of one chat into another |
+| **O** | ⬇️ Demote — remove admin rights |
+| **P** | ⬆️ Promote — grant admin rights |
+
+Plus:
+
+* `/start`, `/help`, `/hack`, `/session`, `/session clear`, `/cancel`, `/ping`
+* OTP finder accepts the current **6 digit** codes as well as legacy 5 digit ones,
+  including grouped (`123 456`), non-ASCII digits and zero-width separators
+* `/convert` — **Pyrogram ⇄ Telethon** conversion, no external service needed
+* `/panel` — owner panel: start text/picture, support link, force-sub channels,
+  maintenance switch, live stats and a broadcast composer
+* Force-subscribe gate with a *Verify* button
+* Per-letter module switch (`DISABLED="C,J"`)
+
+## Requirements
+
+* Python **3.10+** (CI runs 3.10, 3.11 and 3.12)
+* Telegram `API_ID` / `API_HASH` from [my.telegram.org](https://my.telegram.org)
+* A bot token from [@BotFather](https://t.me/BotFather)
+* MongoDB *(optional — needed for user stats, persistent settings and broadcasts)*
+
+## Quick start
+
+```bash
+git clone https://github.com/oyevipthoma88/String_control.git
+cd String_control
+
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp example.env .env && nano .env
+
+cp example.env .env
+$EDITOR .env            # API_ID, API_HASH, BOT_TOKEN, SUDOERS
+
 python3 -m Hack
+```
+
+Deploy: the `Procfile` runs `python3 -m Hack`, so Heroku/Railway/Render only need
+the environment variables above. On a VPS, run it under systemd or `tmux`.
+
+## Configuration
+
+All variables are documented in [`example.env`](example.env). Only three are
+mandatory; everything else has a safe default and the bot logs a clear message
+when something is missing or malformed.
+
+| Variable | Required | Default | Purpose |
+| --- | :---: | --- | --- |
+| `API_ID` / `API_HASH` | ✅ | — | Telegram API credentials |
+| `BOT_TOKEN` | ✅ | — | Bot token |
+| `SUDOERS` | — | empty | Owner IDs (space/comma separated) |
+| `MONGO_URL` / `MONGO_DB` | — | `HACK` | Persistence |
+| `LOG_GROUP_ID` | — | `0` | Action/error log channel |
+| `MUST_JOIN` / `MUST_JOIN_2` | — | empty | Force-subscribe channels |
+| `DISABLED` | — | empty | Disabled menu letters, e.g. `C,J` |
+| `START_PIC` | — | empty | Start screen image URL |
+| `SESSION_TTL` | — | `3600` | Session cache lifetime (seconds) |
+| `LOG_LEVEL` | — | `INFO` | Log verbosity |
+| `BROADCAST_DELAY` / `ACTION_DELAY` | — | `1.0` | Anti-flood pacing |
+| `INVITE_LIMIT` | — | `150` | Max members copied by "Scrap" |
+
+## Session formats
+
+The bot understands both formats and converts between them without needing the
+Pyrogram library installed:
+
+| Format | Layout | Notes |
+| --- | --- | --- |
+| Telethon | `"1"` + urlsafe base64 of `>B{4,16}sH256s` | 263 bytes (IPv4) / 275 (IPv6), keeps `=` padding |
+| Pyrogram v1 | urlsafe base64 of `>B?256sI?` / `>B?256sQ?` | 263 / 267 bytes, padding stripped |
+| Pyrogram v2 | urlsafe base64 of `>BI?256sQ?` | 271 bytes |
+| Pyrogram forks | 290 / 294 / 322 / 326 byte variants | extra leading byte and optional CRC |
+
+Pasted strings may contain newlines, backticks, quotes or the standard (non-URL
+safe) base64 alphabet — all of that is normalised before parsing.
+
+## Project layout
+
+```
+Hack/
+├── __init__.py        # client construction + runtime state (no network on import)
+├── __main__.py        # startup, signal handling, graceful shutdown
+├── core/
+│   ├── session_utils.py  # parse / validate / convert session strings
+│   ├── sessions.py       # bounded TTL cache for user sessions
+│   ├── utils.py          # text, target parsing, OTP extraction, flood-wait retry
+│   └── errors.py         # redacting error reporter + log-group forwarder
+├── database/          # MongoDB users/settings (legacy collection names kept)
+├── functions/func.py  # all Telegram actions (user sessions)
+├── helpers.py         # UI, callback decorator, safe senders, confirmations
+└── plugins/           # start, callback (A–P), owner panel, force-sub, broadcast, UI
+tests/                 # pytest suite (no network required)
+```
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+ruff check .
+pytest
+```
+
+The suite covers session parsing/conversion (cross-checked against Telethon's own
+`StringSession`), the settings cache, force-subscribe parsing, menu/registry
+integrity, secret redaction, and the destructive action loops (ban/leave/invite/
+broadcast) against an in-process fake Telegram client. No test needs Telegram
+credentials or network access.
+
+## Security model
+
+* Session strings are **only** kept in RAM, bounded to 5000 entries, and expire
+  after `SESSION_TTL` of inactivity. `/session clear` removes yours immediately.
+* Sessions and other long base64 blobs are redacted (`<redacted-session>`) before
+  anything is written to the log channel.
+* The bot does **not** forward user messages to the log channel.
+* Destructive actions (ban all, delete chat, terminate, delete account, leave all,
+  logout, broadcast) require a typed confirmation; deleting an account requires
+  typing `DELETE`.
+* Force-subscribe checks fail open only for invite-only channels, which a bot
+  cannot verify by design.
+
+> ⚠️ A session string is a full login. Only use this bot with accounts you own,
+> and keep `SUDOERS` limited to people you trust.
+
+## License
+
+MIT
+
