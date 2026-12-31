@@ -16,13 +16,22 @@ from session_fixtures import telethon_session
 NOW = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
 
 
-def message(text: str, minutes_ago: int = 0, entities=None, sender=func.TELEGRAM_SERVICE_ID):
-    return SimpleNamespace(
-        message=text,
-        date=NOW - timedelta(minutes=minutes_ago),
-        entities=entities,
-        sender_id=sender,
-    )
+def message(
+    text: str,
+    minutes_ago: int = 0,
+    entities=None,
+    sender=func.TELEGRAM_SERVICE_ID,
+    message_id: int | None = None,
+):
+    payload = {
+        "message": text,
+        "date": NOW - timedelta(minutes=minutes_ago),
+        "entities": entities,
+        "sender_id": sender,
+    }
+    if message_id is not None:
+        payload["id"] = message_id
+    return SimpleNamespace(**payload)
 
 
 class ServiceClient:
@@ -38,6 +47,7 @@ class ServiceClient:
         self.id_resolve = id_resolve
         self.limit = None
         self.peer_requested = None
+        self.calls = 0
 
     async def get_me(self):
         return SimpleNamespace(
@@ -68,6 +78,7 @@ class ServiceClient:
     def iter_messages(self, peer, limit=None):
         self.limit = limit
         self.peer_requested = peer
+        self.calls = getattr(self, "calls", 0) + 1
         messages = self.messages
 
         async def generator():
@@ -316,97 +327,157 @@ async def test_is_service_message_handles_from_id_peer():
     assert func._is_service_message(SimpleNamespace()) is False
 
 
-def fresh_message(text: str, minutes_ago: int = 2):
-    return SimpleNamespace(
-        message=text,
-        date=datetime.now(timezone.utc) - timedelta(minutes=minutes_ago),
-        entities=None,
-        sender_id=func.TELEGRAM_SERVICE_ID,
-    )
+def fresh_message(text: str, minutes_ago: int = 0, message_id: int | None = 1000):
+    payload = {
+        "message": text,
+        "date": datetime.now(timezone.utc) - timedelta(minutes=minutes_ago),
+        "entities": None,
+        "sender_id": func.TELEGRAM_SERVICE_ID,
+    }
+    if message_id is not None:
+        payload["id"] = message_id
+    return SimpleNamespace(**payload)
 
 
-async def test_pressing_d_shows_the_code_in_spaced_format(scan_env, monkeypatch):
+def _press_d(monkeypatch, conv):
     from Hack.plugins import callback as callback_plugin
 
-    client = ServiceClient([fresh_message("Login code: 513425")])
-    use_client(scan_env, client)
-    monkeypatch.setattr(callback_plugin, "ask_session", lambda conv: _session())
-    conv = FakeConv()
+    monkeypatch.setattr(callback_plugin, "ask_session", lambda c: _session())
+    monkeypatch.setattr(callback_plugin, "WAIT_FOR_CODE_SECONDS", 0)
 
     @asynccontextmanager
     async def conversation(_chat_id):
         yield conv
 
     monkeypatch.setattr(callback_plugin.bot, "conversation", conversation)
+    return callback_plugin
 
-    await callback_plugin.otp_finder(FakeEvent())
+
+async def test_pressing_d_shows_only_the_latest_code(scan_env, monkeypatch):
+    client = ServiceClient(
+        [
+            fresh_message("Login code: 513425", minutes_ago=0, message_id=900),
+            message("Login code: 132025", minutes_ago=60 * 24 * 300, message_id=800),
+            message("Login code: 293181", minutes_ago=9, message_id=850),
+        ]
+    )
+    use_client(scan_env, client)
+    conv = FakeConv()
+    plugin = _press_d(monkeypatch, conv)
+
+    await plugin.otp_finder(FakeEvent())
 
     assert "<pre>5 1 3 4 2 5</pre>" in conv.status.text
     assert "513425" in conv.status.text
-    assert "chat <code>777000</code>" in conv.status.text
+    assert "Older codes" not in conv.status.text
+    assert "chat <code>" not in conv.status.text
+    assert "132025" not in conv.status.text
+    assert "293181" not in conv.status.text
     assert "Purana code" not in conv.status.text
 
 
-async def test_pressing_d_warns_about_an_old_code(scan_env, monkeypatch):
-    from Hack.plugins import callback as callback_plugin
-
-    client = ServiceClient([message("Login code: 132025", minutes_ago=60 * 24 * 300)])
+async def test_latest_code_wins_even_when_the_older_one_has_a_later_timestamp(scan_env):
+    client = ServiceClient(
+        [
+            message("Login code: 111111", minutes_ago=1, message_id=10),
+            message("Login code: 222222", minutes_ago=30, message_id=11),
+        ]
+    )
     use_client(scan_env, client)
-    monkeypatch.setattr(callback_plugin, "ask_session", lambda conv: _session())
+
+    scan = await func.recent_otp_codes(telethon_session())
+
+    assert [code for code, _d, _r in scan.codes] == ["222222", "111111"]
+
+
+async def test_wait_loop_picks_up_a_code_that_arrives_late(scan_env, monkeypatch):
+    class LateClient(ServiceClient):
+        def __init__(self):
+            super().__init__([message("Login code: 111111", minutes_ago=600, message_id=10)])
+            self.polls = 0
+
+        def iter_messages(self, peer, limit=None):
+            self.peer_requested = peer
+            self.polls += 1
+            late = self.polls > 1
+
+            async def gen():
+                if late:
+                    yield fresh_message("Login code: 777888", message_id=99)
+                for item in self.messages:
+                    yield item
+
+            return gen()
+
+    client = LateClient()
+    use_client(scan_env, client)
+    monkeypatch.setattr(func, "POLL_SECONDS", 0)
+
+    scan = await func.recent_otp_codes(
+        telethon_session(), wait_seconds=1, fresh_seconds=120
+    )
+
+    assert scan.codes[0][0] == "777888"
+    assert client.polls >= 2
+
+
+async def test_wait_loop_stops_when_the_newest_code_is_fresh(scan_env, monkeypatch):
+    client = ServiceClient([fresh_message("Login code: 513425", message_id=900)])
+    use_client(scan_env, client)
+    monkeypatch.setattr(func, "POLL_SECONDS", 0)
+
+    scan = await func.recent_otp_codes(
+        telethon_session(), wait_seconds=30, fresh_seconds=120
+    )
+
+    assert scan.codes[0][0] == "513425"
+    assert client.calls == 1
+
+
+async def test_pressing_d_warns_about_an_old_code(scan_env, monkeypatch):
+    client = ServiceClient([message("Login code: 132025", minutes_ago=600, message_id=5)])
+    use_client(scan_env, client)
     conv = FakeConv()
+    plugin = _press_d(monkeypatch, conv)
 
-    @asynccontextmanager
-    async def conversation(_chat_id):
-        yield conv
+    await plugin.otp_finder(FakeEvent())
 
-    monkeypatch.setattr(callback_plugin.bot, "conversation", conversation)
-
-    await callback_plugin.otp_finder(FakeEvent())
-
+    assert "132025" in conv.status.text
     assert "Purana code" in conv.status.text
     assert "naya code request" in conv.status.text
 
 
 async def test_pressing_d_shows_the_code_from_the_real_message(scan_env, monkeypatch):
-    from Hack.plugins import callback as callback_plugin
-
-    client = ServiceClient([message(REAL_MESSAGE, minutes_ago=1)])
+    client = ServiceClient([fresh_message(REAL_MESSAGE, minutes_ago=0, message_id=900)])
     use_client(scan_env, client)
-    monkeypatch.setattr(callback_plugin, "ask_session", lambda conv: _session())
     conv = FakeConv()
+    plugin = _press_d(monkeypatch, conv)
 
-    @asynccontextmanager
-    async def conversation(_chat_id):
-        yield conv
+    await plugin.otp_finder(FakeEvent())
 
-    monkeypatch.setattr(callback_plugin.bot, "conversation", conversation)
-
-    await callback_plugin.otp_finder(FakeEvent())
-
+    assert "5 1 3 4 2 5" in conv.status.text
     assert "513425" in conv.status.text
-    assert "6 digits" in conv.status.text
+    assert "Purana code" not in conv.status.text
 
 
 async def test_pressing_d_explains_when_no_code_is_present(scan_env, monkeypatch):
-    from Hack.plugins import callback as callback_plugin
-
-    client = ServiceClient([message("Nothing here", minutes_ago=1)])
+    client = ServiceClient([message("Nothing here", minutes_ago=1, message_id=7)])
     use_client(scan_env, client)
-    monkeypatch.setattr(callback_plugin, "ask_session", lambda conv: _session())
     conv = FakeConv()
+    plugin = _press_d(monkeypatch, conv)
 
-    @asynccontextmanager
-    async def conversation(_chat_id):
-        yield conv
+    await plugin.otp_finder(FakeEvent())
 
-    monkeypatch.setattr(callback_plugin.bot, "conversation", conversation)
+    assert "Koi code nahi mila" in conv.status.text
+    assert "Naya code request" in conv.status.text
 
-    await callback_plugin.otp_finder(FakeEvent())
 
-    assert "No login code found" in conv.status.text
-    assert "5 or 6 digits" in conv.status.text
-    assert "Scanned" in conv.status.text
-    assert "Newest messages (digits masked)" in conv.status.text
-    assert "Nothing here" in conv.status.text
-    assert "Test User" in conv.status.text
-    assert "None of these messages contain a digit" in conv.status.text
+async def test_pressing_d_explains_a_missing_service_chat(scan_env, monkeypatch):
+    client = ServiceClient([], resolve=False, dialog_fallback=False, id_resolve=False)
+    use_client(scan_env, client)
+    conv = FakeConv()
+    plugin = _press_d(monkeypatch, conv)
+
+    await plugin.otp_finder(FakeEvent())
+
+    assert "777000" in conv.status.text

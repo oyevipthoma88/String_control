@@ -41,7 +41,6 @@ from Hack.functions import (
     two_factor_status,
 )
 from Hack.helpers import (
-    DIV,
     ask_text,
     confirm,
     log_event,
@@ -52,7 +51,9 @@ from Hack.helpers import (
 LOG = logging.getLogger(__name__)
 
 # A login code older than this is almost certainly not the one the user wants.
-STALE_CODE_MINUTES = 15
+FRESH_CODE_SECONDS = 120
+# How long to wait for a code that is still in flight when D is pressed.
+WAIT_FOR_CODE_SECONDS = 20.0
 
 BROADCAST_BUTTONS = [
     [Button.inline("👥 Groups", data="BC_GROUPS", style="primary")],
@@ -155,63 +156,31 @@ async def otp_finder(event) -> None:
         session = await ask_session(conv)
         if not session:
             return
-        status = await progress_reporter(conv, "🔍 Reading your Telegram service chat…")
+        status = await progress_reporter(
+            conv, "🔍 Latest code dhoondh raha hoon… (naya code aaye to 20s tak wait)"
+        )
         try:
-            scan = await recent_otp_codes(session)
+            scan = await recent_otp_codes(
+                session, wait_seconds=WAIT_FOR_CODE_SECONDS, fresh_seconds=FRESH_CODE_SECONDS
+            )
         except Exception as exc:
             return await _fail(conv, exc)
 
-        account = f"\n👤 <i>{esc(scan.account)}</i>" if scan.account else ""
-        chat = f"chat <code>{scan.peer_id or 'unknown'}</code> · {scan.scanned} messages"
-
         if not scan.peer_found:
-            return await status(
-                f"⚠️ <b>Telegram service chat not found</b>{account}\n\n{esc(scan.note)}"
-            )
+            return await status(f"⚠️ Telegram service chat (777000) nahi mila.\n{esc(scan.note)}")
         if not scan.found:
-            preview = "\n".join(f"• {esc(line)}" for line in scan.samples) or "• (no text messages)"
-            hint = ""
-            if scan.digit_messages == 0:
-                hint = (
-                    "• <b>None of these messages contain a digit</b> - the code was "
-                    "delivered by SMS or to another account.\n"
-                )
-            if scan.service_messages == 0:
-                hint += "• <b>No messages from the 777000 service account</b> in this chat.\n"
             return await status(
-                f"ℹ️ <b>No login code found</b>{account}\n\n"
-                f"Scanned {chat} in the Telegram chat.\n\n"
-                f"<b>Newest messages (digits masked)</b>\n{preview}\n\n"
-                + hint
-                + "• Codes are <b>5 or 6 digits</b> - plain, grouped (<code>123 456</code>), "
-                "spaced (<code>4 8 1 9 2 0</code>) or non-ASCII digits all work.\n"
-                "• Request a fresh code, then tap <b>D</b> again."
+                "❌ <b>Koi code nahi mila</b>\n"
+                f"{scan.scanned} messages dekhe. Naya code request karke <b>D</b> dabao."
             )
 
-        code, when, _raw = scan.codes[0]
-        age = minutes_since(when)
+        code, when, _body = scan.codes[0]
         aged = relative_time(when)
-        lines = [
-            f"<b>🔍 Login code</b>{account}",
-            chat,
-            DIV,
-            f"<pre>{esc(spaced_digits(code))}</pre>",
-            f"<code>{esc(code)}</code> — tap to copy · {len(code)} digits · {esc(aged)}",
-        ]
-        if age is not None and age > STALE_CODE_MINUTES:
-            lines.append(
-                f"⚠️ <b>Purana code</b> ({esc(aged)}) — naya code request karke "
-                "<b>D</b> dabao."
-            )
-        older = scan.codes[1:4]
-        if older:
-            lines += [DIV, "<b>Older codes</b>"]
-            lines += [
-                f"• <code>{esc(value)}</code> — {esc(relative_time(moment))}"
-                for value, moment, _body in older
-            ]
-        lines += [DIV, "<i>Tap D again to re-scan.</i>"]
-        await status("\n".join(lines))
+        age = minutes_since(when)
+        text = f"<pre>{esc(spaced_digits(code))}</pre>\n<code>{esc(code)}</code> · {esc(aged)}"
+        if age is not None and age * 60 > FRESH_CODE_SECONDS:
+            text += "\n⚠️ Purana code hai — naya code request karke <b>D</b> dabao."
+        await status(text)
         await log_event("🔍 OTP scanned", await _sender(event))
 
 
