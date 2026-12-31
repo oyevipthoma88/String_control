@@ -29,6 +29,11 @@ class ServiceClient:
         self.dialog_fallback = dialog_fallback
         self.limit = None
 
+    async def get_me(self):
+        return SimpleNamespace(
+            id=42, first_name="Test", last_name="User", username="tester", phone="15551234567"
+        )
+
     async def get_entity(self, entity):
         if self.resolve and entity == "Telegram":
             return SimpleNamespace(id=func.TELEGRAM_SERVICE_ID)
@@ -131,12 +136,12 @@ async def test_no_codes_still_reports_how_many_messages_were_scanned(scan_env):
     assert scan.peer_found is True
 
 
-async def test_scan_looks_deeper_than_25_messages(scan_env):
+async def test_scan_looks_deep_into_the_service_chat(scan_env):
     client = ServiceClient([])
     use_client(scan_env, client)
 
     await func.recent_otp_codes(telethon_session())
-    assert client.limit == 50
+    assert client.limit == 100
 
 
 async def test_peer_fallback_uses_dialogs(scan_env):
@@ -155,6 +160,25 @@ async def test_missing_service_chat_is_explained_not_raised(scan_env):
     assert scan.peer_found is False
     assert "Telegram" in scan.note
     assert scan.codes == []
+
+
+async def test_scan_reports_account_and_masked_previews(scan_env):
+    client = ServiceClient(
+        [
+            message("Login code: 481920", minutes_ago=1),
+            message("Your account 555 is now logged in from 1.2.3.4", minutes_ago=2),
+        ]
+    )
+    use_client(scan_env, client)
+
+    scan = await func.recent_otp_codes(telethon_session())
+
+    assert "Test User" in scan.account
+    assert "@tester" in scan.account
+    assert "+15551234567" in scan.account
+    assert len(scan.samples) == 2
+    assert all(not any(ch.isdigit() for ch in sample) for sample in scan.samples)
+    assert scan.digit_messages == 2
 
 
 async def test_messages_without_text_are_skipped(scan_env):
@@ -247,3 +271,7 @@ async def test_pressing_d_explains_when_no_code_is_present(scan_env, monkeypatch
     assert "No login code found" in conv.status.text
     assert "5 or 6 digits" in conv.status.text
     assert "Scanned" in conv.status.text
+    assert "Newest messages (digits masked)" in conv.status.text
+    assert "Nothing here" in conv.status.text
+    assert "Test User" in conv.status.text
+    assert "None of these messages contain a digit" in conv.status.text
