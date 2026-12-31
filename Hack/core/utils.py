@@ -55,6 +55,11 @@ _OTP_CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _OTP_PLAIN_RE = re.compile(r"(?<!\d)(\d{5,6})(?!\d)")
+# A maximal digit run with optional inline separators ("4 8 1 9 2 0", "48-19-20").
+# Newlines are excluded so unrelated numbers on separate lines never merge.
+_OTP_LOOSE_RE = re.compile(
+    r"(?<!\d)\d(?:[ \u00a0\u202f\u2011\u2010-\u2015.,/\-]?\d)*(?!\d)"
+)
 
 
 def normalize_digits(text: object) -> str:
@@ -171,7 +176,22 @@ def extract_otp(text: object) -> str | None:
         match = pattern.search(cleaned)
         if match:
             return match.group(1)
+    return _loose_otp(cleaned)
+
+
+def _loose_otp(cleaned: str) -> str | None:
+    """Find a 5-6 digit code that clients rendered with separators."""
+    for match in _OTP_LOOSE_RE.finditer(cleaned):
+        digits = re.sub(r"\D", "", match.group(0))
+        if 5 <= len(digits) <= 6:
+            return digits
     return None
+
+
+def mask_digits(text: object, limit: int = 160) -> str:
+    """Redact every digit so a message can be shown as a format preview."""
+    masked = re.sub(r"\d", "#", "" if text is None else str(text))
+    return re.sub(r"\s+", " ", masked).strip()[:limit]
 
 
 def flood_wait_seconds(exc: BaseException) -> int | None:

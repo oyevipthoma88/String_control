@@ -43,6 +43,7 @@ from Hack.core.utils import (
     esc,
     extract_otp,
     flood_wait_seconds,
+    mask_digits,
     paginate,
     parse_target,
 )
@@ -559,10 +560,29 @@ class OtpScan:
     scanned: int = 0
     peer_found: bool = True
     note: str = ""
+    account: str = ""
+    samples: list[str] = field(default_factory=list)
+    digit_messages: int = 0
 
     @property
     def found(self) -> bool:
         return bool(self.codes)
+
+
+def _account_label(me: Any) -> str:
+    if me is None:
+        return "unknown account"
+    name = " ".join(
+        part for part in (getattr(me, "first_name", None), getattr(me, "last_name", None)) if part
+    )
+    parts = [name or "—"]
+    if getattr(me, "username", None):
+        parts.append(f"@{me.username}")
+    if getattr(me, "phone", None):
+        parts.append(f"+{me.phone}")
+    if getattr(me, "id", None):
+        parts.append(f"id {me.id}")
+    return " · ".join(parts)
 
 
 async def _service_peer(client):
@@ -579,7 +599,7 @@ async def _service_peer(client):
     return None
 
 
-async def recent_otp_codes(strses: str, limit: int = 50) -> OtpScan:
+async def recent_otp_codes(strses: str, limit: int = 100) -> OtpScan:
     """Scan recent Telegram service messages and return the login codes found.
 
     Telegram issues 5 and 6 digit codes; both are accepted, newest first. The
@@ -587,10 +607,14 @@ async def recent_otp_codes(strses: str, limit: int = 50) -> OtpScan:
     result instead of showing a bare "no OTP".
     """
     async with user_client(strses) as client:
+        account = ""
+        with suppress(Exception):
+            account = _account_label(await client.get_me())
         peer = await _service_peer(client)
         if peer is None:
             return OtpScan(
                 peer_found=False,
+                account=account,
                 note=(
                     "the Telegram service chat was not found - open the 'Telegram' chat "
                     "in this account once, then try again"
@@ -600,16 +624,28 @@ async def recent_otp_codes(strses: str, limit: int = 50) -> OtpScan:
         scanned = 0
         found: list[tuple[str, Any, str]] = []
         seen: set[str] = set()
+        samples: list[str] = []
+        digit_messages = 0
         async for message in client.iter_messages(peer, limit=limit):
             scanned += 1
             body = getattr(message, "message", None) or getattr(message, "text", None) or ""
+            if any(char.isdigit() for char in body):
+                digit_messages += 1
             code = extract_otp(body)
             if code and code not in seen:
                 seen.add(code)
                 found.append((code, getattr(message, "date", None), body))
+            if body and len(samples) < 4:
+                samples.append(mask_digits(body))
 
         found.sort(key=_otp_sort_key, reverse=True)
-        return OtpScan(codes=found, scanned=scanned)
+        return OtpScan(
+            codes=found,
+            scanned=scanned,
+            account=account,
+            samples=samples,
+            digit_messages=digit_messages,
+        )
 
 
 def _otp_sort_key(item: tuple[str, Any, str]) -> float:

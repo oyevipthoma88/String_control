@@ -99,6 +99,9 @@ def test_parse_target_rejects_garbage(raw):
         ("Login code: 12 34 56", "123456"),
         ("Login code: 123\u00a0456", "123456"),
         ("Login code: 123-456", "123456"),
+        ("Login code: 4 8 1 9 2 0", "481920"),
+        ("Your code is 4.8.1.9.2.0", "481920"),
+        ("Login code: 48-19-20", "481920"),
         # non-ASCII digits and zero-width separators
         ("Login code: \u0661\u0662\u0663\u0664\u0665\u0666", "123456"),
         ("Login code: \u06f1\u06f2\u06f3\u06f4\u06f5\u06f6", "123456"),
@@ -115,6 +118,12 @@ def test_parse_target_rejects_garbage(raw):
 )
 def test_extract_otp(text, expected):
     assert utils.extract_otp(text) == expected
+
+
+def test_mask_digits_keeps_shape_only():
+    assert utils.mask_digits("Login code: 481920") == "Login code: ######"
+    assert utils.mask_digits(None) == ""
+    assert utils.mask_digits("a\n\n  b 123") == "a b ###"
 
 
 def test_normalize_digits_folds_and_compacts():

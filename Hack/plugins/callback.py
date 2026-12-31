@@ -151,20 +151,36 @@ async def otp_finder(event) -> None:
         except Exception as exc:
             return await _fail(conv, exc)
 
+        account = f"\n👤 <i>{esc(scan.account)}</i>" if scan.account else ""
+
         if not scan.peer_found:
-            return await status(f"⚠️ <b>Telegram chat not found</b>\n\n{esc(scan.note)}")
-        if not scan.found:
             return await status(
-                "ℹ️ <b>No login code found</b>\n\n"
-                f"Scanned <code>{scan.scanned}</code> recent messages in your "
+                f"⚠️ <b>Telegram chat not found</b>{account}\n\n{esc(scan.note)}"
+            )
+        if not scan.found:
+            preview = "\n".join(f"• {esc(line)}" for line in scan.samples) or "• (no text messages)"
+            hint = ""
+            if scan.digit_messages == 0:
+                hint = (
+                    "• <b>None of these messages contain a digit</b> - the code was "
+                    "delivered by SMS or to another account.\n"
+                )
+            return await status(
+                f"ℹ️ <b>No login code found</b>{account}\n\n"
+                f"Scanned <code>{scan.scanned}</code> recent messages in the "
                 "<b>Telegram</b> chat.\n\n"
-                "• Login codes are <b>5 or 6 digits</b> - both are supported.\n"
-                "• Request a code, then tap <b>D</b> again within a few minutes.\n"
-                "• Codes delivered by SMS or inside another app never appear here."
+                f"<b>Newest messages (digits masked)</b>\n{preview}\n\n"
+                + hint
+                + "• Codes are <b>5 or 6 digits</b> - plain, grouped (<code>123 456</code>), "
+                "spaced (<code>4 8 1 9 2 0</code>) or non-ASCII digits all work.\n"
+                "• The code must belong to <b>this</b> account - a code requested for "
+                "another phone/account never appears here.\n"
+                "• Request a fresh code, then tap <b>D</b> again."
             )
 
         lines = [
-            f"<b>🔍 Login codes</b> <i>({scan.scanned} messages scanned)</i>",
+            f"<b>🔍 Login codes</b>{account}",
+            f"<i>{scan.scanned} messages scanned</i>",
             DIV,
         ]
         for code, date, _raw in scan.codes[:5]:
