@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/oyevipthoma88/String_control/actions/workflows/ci.yml/badge.svg)](https://github.com/oyevipthoma88/String_control/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/tests-216%20passing-brightgreen.svg)](tests)
+[![Tests](https://img.shields.io/badge/tests-219%20passing-brightgreen.svg)](tests)
 
 A Telegram bot that takes a **Telethon** (`1…`) or **Pyrogram** (base64url) string
 session and runs account tools against it: account inspection, session revocation,
@@ -43,6 +43,10 @@ Plus:
   prints it as `5 1 3 4 2 5` plus a tap-to-copy form with its age
 * only messages that actually say `Login code:` are trusted; IPv4 addresses such
   as `5.19.71.3` (six digits once dots are dropped) are never read as a code
+* every tap polls for 8 s (a code still in flight is caught) and up to 20 s while
+  the newest code is stale, returning the moment a newer message carries a code
+* when even the newest code is older than 5 minutes the reply names the phone
+  number of the scanned session, because the usual cause is a wrong session
 * `/convert` — **Pyrogram ⇄ Telethon** conversion, no external service needed
 * `/panel` — owner panel: start text/picture, support link, force-sub channels,
   maintenance switch, live stats and a broadcast composer
