@@ -40,6 +40,7 @@ from Hack.core.session_utils import (
 )
 from Hack.core.utils import (
     Target,
+    entity_texts,
     esc,
     extract_otp,
     flood_wait_seconds,
@@ -632,6 +633,12 @@ async def recent_otp_codes(strses: str, limit: int = 100) -> OtpScan:
             if any(char.isdigit() for char in body):
                 digit_messages += 1
             code = extract_otp(body)
+            if code is None:
+                # Telegram can wrap the code in a spoiler entity; try its slice.
+                for part in entity_texts(body, getattr(message, "entities", None)):
+                    code = extract_otp(part)
+                    if code:
+                        break
             if code and code not in seen:
                 seen.add(code)
                 found.append((code, getattr(message, "date", None), body))

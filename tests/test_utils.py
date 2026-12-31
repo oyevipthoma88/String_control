@@ -102,6 +102,11 @@ def test_parse_target_rejects_garbage(raw):
         ("Login code: 4 8 1 9 2 0", "481920"),
         ("Your code is 4.8.1.9.2.0", "481920"),
         ("Login code: 48-19-20", "481920"),
+        # invisible separators Telegram/clients can insert between digits
+        ("Login code: 5\u20631\u20633\u20634\u20632\u20635", "513425"),
+        ("Login code: 5\u00ad1\u00ad3\u00ad4\u00ad2\u00ad5", "513425"),
+        ("Login code: 5\u00b71\u00b73\u00b74\u00b72\u00b75", "513425"),
+        ("Login code: 5\u20601\u20603\u20604\u20602\u20605", "513425"),
         # non-ASCII digits and zero-width separators
         ("Login code: \u0661\u0662\u0663\u0664\u0665\u0666", "123456"),
         ("Login code: \u06f1\u06f2\u06f3\u06f4\u06f5\u06f6", "123456"),
@@ -118,6 +123,34 @@ def test_parse_target_rejects_garbage(raw):
 )
 def test_extract_otp(text, expected):
     assert utils.extract_otp(text) == expected
+
+
+def test_extract_otp_of_the_current_telegram_message():
+    message = (
+        "Login code: 513425. Do not give this code to anyone, even if they say "
+        "they are from Telegram!\n\n"
+        "\u2757\ufe0fThis code can be used to log in to your Telegram account. "
+        "We never ask it for anything else.\n\n"
+        "If you didn't request this code by trying to log in on another device, "
+        "simply ignore this message."
+    )
+    assert utils.extract_otp(message) == "513425"
+
+
+def test_entity_texts_slices_utf16_offsets():
+    class Entity:
+        def __init__(self, offset, length):
+            self.offset, self.length = offset, length
+
+    text = "Login code: 513425. Do not share"
+    assert utils.entity_texts(text, [Entity(12, 6)]) == ["513425"]
+    # an emoji before the code shifts offsets by two UTF-16 units
+    text = "\U0001f512 Login code: 513425"
+    assert utils.entity_texts(text, [Entity(15, 6)]) == ["513425"]
+    assert utils.entity_texts(text, [Entity(0, 2)]) == ["\U0001f512"]
+    assert utils.entity_texts(text, [Entity(0, 0), None, "bad"]) == []
+    assert utils.entity_texts("", [Entity(0, 2)]) == []
+    assert utils.entity_texts(text, None) == []
 
 
 def test_mask_digits_keeps_shape_only():
