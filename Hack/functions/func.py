@@ -635,6 +635,7 @@ class _Collector:
     codes: list[tuple[str, Any, str]] = field(default_factory=list)
     order: list[tuple[int, float]] = field(default_factory=list)
     strict: list[bool] = field(default_factory=list)
+    baseline_id: int = 0
     seen_message_ids: set[int] = field(default_factory=set)
     seen_codes: set[str] = field(default_factory=set)
 
@@ -664,13 +665,19 @@ async def recent_otp_codes(
     *,
     wait_seconds: float = 0,
     fresh_seconds: float = 120,
+    settle_seconds: float = 8,
 ) -> OtpScan:
     """Return the login codes of the Telegram service chat, newest first.
 
     Ordering uses the message id, which grows monotonically inside a chat, so a
     code that arrived seconds ago always wins over an older one whose timestamp
-    happens to be equal. When the newest code is older than ``fresh_seconds``
-    and ``wait_seconds`` is set, the chat is polled until a fresh code shows up.
+    happens to be equal.
+
+    Polling rules: when a code older than ``fresh_seconds`` is the newest one, the
+    chat is polled until a fresh code shows up (or ``wait_seconds`` runs out).
+    Even when a code exists, ``settle_seconds`` of polling always happens so a
+    message that is still in flight is not missed; the wait ends immediately once
+    a message newer than the first read carries a code.
     """
     async with user_client(strses) as client:
         account = ""
@@ -689,10 +696,21 @@ async def recent_otp_codes(
 
         collector = _Collector()
         await _collect_codes(client, peer, limit, collector)
+        collector.baseline_id = collector.first_message_id or 0
 
+        # Always give a code that is still in flight a short settle window: pressing
+        # D right after requesting a code is the normal flow, and the message may
+        # land a few seconds later than the first read. While the newest code is
+        # still stale, keep polling for the full wait window instead.
+        settle_deadline = monotonic() + max(0.0, settle_seconds)
         deadline = monotonic() + max(0.0, wait_seconds)
-        while wait_seconds > 0 and not _has_fresh_code(collector, fresh_seconds):
-            if monotonic() >= deadline:
+        while True:
+            if _code_arrived_after_baseline(collector):
+                break
+            now = monotonic()
+            if now >= deadline:
+                break
+            if collector.codes and now >= settle_deadline and _newest_is_fresh(collector, fresh_seconds):
                 break
             await asyncio.sleep(POLL_SECONDS)
             await _collect_codes(client, peer, POLL_MESSAGES, collector)
@@ -745,19 +763,78 @@ def _sort_codes(collector: _Collector) -> None:
     collector.strict = [collector.strict[i] for i in order]
 
 
+def _newest_code(collector: _Collector) -> tuple[str, Any] | tuple[None, None]:
+    """Newest keyword-anchored code, falling back to the newest loose one."""
+    for (code, date, _body), strict in zip(collector.codes, collector.strict, strict=True):
+        if strict:
+            return code, date
+    if collector.codes:
+        code, date, _body = collector.codes[0]
+        return code, date
+    return None, None
+
+
+def _newest_is_fresh(collector: _Collector, fresh_seconds: float) -> bool:
+    _code, date = _newest_code(collector)
+    age = minutes_since(date)
+    return age is not None and age * 60 <= fresh_seconds
+
+
+def _code_arrived_after_baseline(collector: _Collector) -> bool:
+    """True when the newest relevant code comes from a message newer than the first read."""
+    if not collector.baseline_id or not collector.order:
+        return False
+    for rank, strict in zip(collector.order, collector.strict, strict=True):
+        if strict:
+            return rank[0] > collector.baseline_id
+    return collector.order[0][0] > collector.baseline_id
+
+
+async def _collect_codes(client: Any, peer: Any, limit: int, collector: _Collector) -> None:
+    """Merge the newest ``limit`` messages of ``peer`` into ``collector``."""
+    async for message in client.iter_messages(peer, limit=limit):
+        message_id = getattr(message, "id", None)
+        if isinstance(message_id, int):
+            if message_id in collector.seen_message_ids:
+                continue
+            collector.seen_message_ids.add(message_id)
+        collector.scanned += 1
+        if collector.first_message_id is None:
+            collector.first_message_id = message_id
+
+        body = getattr(message, "message", None) or getattr(message, "text", None) or ""
+        if _is_service_message(message) or collector.scanned == 1:
+            collector.service_messages += 1
+            if body:
+                if any(char.isdigit() for char in body):
+                    collector.digit_messages += 1
+                if len(collector.samples) < 4:
+                    collector.samples.append(mask_digits(body))
+
+        strict = strict_otp(body)
+        if strict is None:
+            # Telegram can wrap the code in a spoiler entity; try its slice.
+            for part in entity_texts(body, getattr(message, "entities", None)):
+                strict = strict_otp(part)
+                if strict:
+                    break
+        code = strict or extract_otp(body)
+        if not code or code in collector.seen_codes:
+            continue
+        collector.seen_codes.add(code)
+        date = getattr(message, "date", None)
+        collector.codes.append((code, date, body))
+        collector.order.append((_message_rank(message_id), _timestamp(date)))
+        collector.strict.append(bool(strict))
+        _sort_codes(collector)
+
+
 def _message_rank(message_id: object) -> int:
     return message_id if isinstance(message_id, int) else 0
 
 
 def _timestamp(date: object) -> float:
     return date.timestamp() if hasattr(date, "timestamp") else 0.0
-
-
-def _has_fresh_code(collector: _Collector, fresh_seconds: float) -> bool:
-    if not collector.codes:
-        return False
-    age = minutes_since(collector.codes[0][1])
-    return age is not None and age * 60 <= fresh_seconds
 
 
 def _is_service_message(message: Any) -> bool:

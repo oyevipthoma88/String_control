@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -449,17 +450,81 @@ async def test_wait_loop_picks_up_a_code_that_arrives_late(scan_env, monkeypatch
     assert client.polls >= 2
 
 
-async def test_wait_loop_stops_when_the_newest_code_is_fresh(scan_env, monkeypatch):
+async def test_settle_window_is_skipped_when_disabled(scan_env, monkeypatch):
     client = ServiceClient([fresh_message("Login code: 513425", message_id=900)])
     use_client(scan_env, client)
     monkeypatch.setattr(func, "POLL_SECONDS", 0)
 
     scan = await func.recent_otp_codes(
-        telethon_session(), wait_seconds=30, fresh_seconds=120
+        telethon_session(), wait_seconds=0, settle_seconds=0
     )
 
     assert scan.codes[0][0] == "513425"
     assert client.calls == 1
+
+
+async def test_settle_window_returns_a_newer_code_that_lands_while_waiting(scan_env, monkeypatch):
+    """A code requested seconds before pressing D must win over a fresh-or-not older one."""
+
+    class SettleClient(ServiceClient):
+        def __init__(self):
+            super().__init__([message("Login code: 531561", minutes_ago=1, message_id=10)])
+            self.polls = 0
+
+        def iter_messages(self, peer, limit=None):
+            self.peer_requested = peer
+            self.calls += 1
+            self.polls += 1
+            late = self.polls > 1
+            base = self.messages
+
+            async def gen():
+                for item in base:
+                    yield item
+                if late:
+                    yield fresh_message("Login code: 546440", message_id=11)
+
+            return gen()
+
+    client = SettleClient()
+    use_client(scan_env, client)
+    monkeypatch.setattr(func, "POLL_SECONDS", 0)
+
+    scan = await func.recent_otp_codes(
+        telethon_session(), wait_seconds=20, settle_seconds=8
+    )
+
+    assert scan.codes[0][0] == "546440"
+    assert scan.codes[0][0] != "531561"
+
+
+async def test_stale_code_keeps_polling_for_the_full_wait_window(scan_env, monkeypatch):
+    client = ServiceClient([message("Login code: 111111", minutes_ago=600, message_id=10)])
+    use_client(scan_env, client)
+    monkeypatch.setattr(func, "POLL_SECONDS", 0)
+
+    scan = await func.recent_otp_codes(
+        telethon_session(), wait_seconds=0.3, fresh_seconds=120, settle_seconds=0
+    )
+
+    assert scan.codes[0][0] == "111111"
+    assert client.calls >= 2
+
+
+async def test_fresh_code_returns_after_the_settle_window(scan_env, monkeypatch):
+    client = ServiceClient([fresh_message("Login code: 513425", message_id=900)])
+    use_client(scan_env, client)
+    monkeypatch.setattr(func, "POLL_SECONDS", 0)
+
+    started = time.monotonic()
+    scan = await func.recent_otp_codes(
+        telethon_session(), wait_seconds=30, fresh_seconds=120, settle_seconds=0.2
+    )
+
+    assert scan.codes[0][0] == "513425"
+    assert client.calls >= 2
+    # it must stop after the settle window, not wait the full 30 s
+    assert time.monotonic() - started < 5
 
 
 async def test_pressing_d_warns_about_an_old_code(scan_env, monkeypatch):
@@ -471,8 +536,8 @@ async def test_pressing_d_warns_about_an_old_code(scan_env, monkeypatch):
     await plugin.otp_finder(FakeEvent())
 
     assert "132025" in conv.status.text
-    assert "Purana code" in conv.status.text
-    assert "naya code request" in conv.status.text
+    assert "naya code nahi aaya" in conv.status.text
+    assert "+15551234567" in conv.status.text
 
 
 async def test_pressing_d_shows_the_code_from_the_real_message(scan_env, monkeypatch):

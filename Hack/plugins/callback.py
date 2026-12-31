@@ -7,6 +7,7 @@ scoped to the user. Destructive actions require an explicit typed confirmation.
 from __future__ import annotations
 
 import logging
+import re
 from contextlib import suppress
 
 from telethon.tl.custom import Button
@@ -54,6 +55,12 @@ LOG = logging.getLogger(__name__)
 FRESH_CODE_SECONDS = 120
 # How long to wait for a code that is still in flight when D is pressed.
 WAIT_FOR_CODE_SECONDS = 20.0
+# Always poll this long, even when a code already exists: the fresh one may land
+# a few seconds after the scan starts.
+SETTLE_SECONDS = 8.0
+# From here on the code is reported as old, with the account's phone number so a
+# session/account mismatch is obvious.
+OLD_CODE_SECONDS = 300
 
 BROADCAST_BUTTONS = [
     [Button.inline("👥 Groups", data="BC_GROUPS", style="primary")],
@@ -150,18 +157,24 @@ async def ban_everyone(event) -> None:
         await log_event("🚫 Ban all executed", await _sender(event), extra=result.summary)
 
 
+def _phone_of(account: str) -> str:
+    match = re.search(r"\+\d{6,}", account or "")
+    return match.group(0) if match else ""
+
+
 @on_callback("D", letter="D")
 async def otp_finder(event) -> None:
     async with bot.conversation(event.chat_id) as conv:
         session = await ask_session(conv)
         if not session:
             return
-        status = await progress_reporter(
-            conv, "🔍 Latest code dhoondh raha hoon… (naya code aaye to 20s tak wait)"
-        )
+        status = await progress_reporter(conv, "🔍 Latest code dhoondh raha hoon…")
         try:
             scan = await recent_otp_codes(
-                session, wait_seconds=WAIT_FOR_CODE_SECONDS, fresh_seconds=FRESH_CODE_SECONDS
+                session,
+                wait_seconds=WAIT_FOR_CODE_SECONDS,
+                fresh_seconds=FRESH_CODE_SECONDS,
+                settle_seconds=SETTLE_SECONDS,
             )
         except Exception as exc:
             return await _fail(conv, exc)
@@ -178,8 +191,13 @@ async def otp_finder(event) -> None:
         aged = relative_time(when)
         age = minutes_since(when)
         text = f"<pre>{esc(spaced_digits(code))}</pre>\n<code>{esc(code)}</code> · {esc(aged)}"
-        if age is not None and age * 60 > FRESH_CODE_SECONDS:
-            text += "\n⚠️ Purana code hai — naya code request karke <b>D</b> dabao."
+        if age is not None and age * 60 > OLD_CODE_SECONDS:
+            who = f" ({esc(phone)})" if (phone := _phone_of(scan.account)) else ""
+            text += (
+                f"\n⚠️ Is account{who} me koi naya code nahi aaya "
+                f"(newest {esc(aged)}).\n"
+                "Jo number code receive kar raha hai, uska session do."
+            )
         await status(text)
         await log_event("🔍 OTP scanned", await _sender(event))
 
