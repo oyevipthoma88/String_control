@@ -67,6 +67,9 @@ _OTP_SEP = "[\\s\u00a0\u202f\u2007\u2009\u00b7\u2010-\u2015\\-.,/]"
 _OTP_LOOSE_RE = re.compile(rf"(?<!\d)\d(?:{_OTP_SEP}{{0,2}}\d)*(?!\d)")
 # Same run, but harvested right after a code keyword so odd separators cannot
 # hide it ("Login code: 5\u2061 1 3 4 2 5").
+# An IPv4 address such as 5.19.71.3 is six digits once the dots are dropped, so
+# it must never be read as a code.
+_IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 _OTP_ANCHOR_RE = re.compile(
     r"(?:login\s*code|log[\s-]*in\s*code|verification\s*code|security\s*code|"
     r"confirmation\s*code|one[\s-]*time\s*(?:code|password)|passcode|otp|code)",
@@ -184,11 +187,24 @@ def extract_otp(text: object) -> str | None:
     if not isinstance(text, str) or not text:
         return None
     cleaned = normalize_digits(text)
+    anchored = _anchored_otp(cleaned)
+    if anchored:
+        return anchored
     for pattern in (_OTP_CONTEXT_RE, _OTP_PLAIN_RE):
         match = pattern.search(cleaned)
         if match:
             return match.group(1)
-    return _anchored_otp(cleaned) or _loose_otp(cleaned) or _first_line_otp(cleaned)
+    return _loose_otp(cleaned) or _first_line_otp(cleaned)
+
+
+def strict_otp(text: object) -> str | None:
+    """Extract a code only when it follows a code keyword.
+
+    Login code messages always say "Login code: 123456" (or "OTP", "verification
+    code"...). Requiring the keyword keeps unrelated numbers - IP addresses, port
+    numbers, order ids - from being reported as the code.
+    """
+    return _anchored_otp(normalize_digits(text))
 
 
 def _digits(value: str) -> str:
@@ -200,7 +216,7 @@ def _anchored_otp(cleaned: str) -> str | None:
     pattern = re.compile(rf"[^0-9]{{0,12}}({_OTP_SEP}?\d(?:{_OTP_SEP}{{0,2}}\d){{3,6}})(?!\d)")
     for anchor in _OTP_ANCHOR_RE.finditer(cleaned):
         match = pattern.match(cleaned[anchor.end() : anchor.end() + 80])
-        if match:
+        if match and not _IPV4_RE.match(match.group(1)):
             digits = _digits(match.group(1))
             if 4 <= len(digits) <= 6:
                 return digits
@@ -210,6 +226,8 @@ def _anchored_otp(cleaned: str) -> str | None:
 def _loose_otp(cleaned: str) -> str | None:
     """Find a 5-6 digit code that clients rendered with separators."""
     for match in _OTP_LOOSE_RE.finditer(cleaned):
+        if _IPV4_RE.match(match.group(0)):
+            continue
         digits = _digits(match.group(0))
         if 5 <= len(digits) <= 6:
             return digits
@@ -219,6 +237,8 @@ def _loose_otp(cleaned: str) -> str | None:
 def _first_line_otp(cleaned: str) -> str | None:
     """Last resort: a first line that contains nothing but the code."""
     first = cleaned.strip().splitlines()[0] if cleaned.strip() else ""
+    if _IPV4_RE.match(first.strip()):
+        return None
     digits = _digits(first)
     return digits if 5 <= len(digits) <= 6 else None
 

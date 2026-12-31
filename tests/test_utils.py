@@ -104,6 +104,9 @@ def test_parse_target_rejects_garbage(raw):
         ("Login code: 48-19-20", "481920"),
         # invisible separators Telegram/clients can insert between digits
         ("Login code: 5\u20631\u20633\u20634\u20632\u20635", "513425"),
+        # an IPv4 address is six digits once dots are dropped - never a code
+        ("New login from 5.19.71.3 at 18:31", None),
+        ("New login from 51.97.13.5", None),
         ("Login code: 5\u00ad1\u00ad3\u00ad4\u00ad2\u00ad5", "513425"),
         ("Login code: 5\u00b71\u00b73\u00b74\u00b72\u00b75", "513425"),
         ("Login code: 5\u20601\u20603\u20604\u20602\u20605", "513425"),
@@ -123,6 +126,15 @@ def test_parse_target_rejects_garbage(raw):
 )
 def test_extract_otp(text, expected):
     assert utils.extract_otp(text) == expected
+
+
+def test_strict_otp_needs_a_code_keyword():
+    assert utils.strict_otp("Login code: 271233. Do not give this code to anyone") == "271233"
+    assert utils.strict_otp("Your verification code is 271233") == "271233"
+    assert utils.strict_otp("Your code: 271233") == "271233"
+    assert utils.strict_otp("New login from 5.19.71.3 at 18:31") is None
+    assert utils.strict_otp("Security notice: session id 768194 ended") is None
+    assert utils.strict_otp(None) is None
 
 
 def test_extract_otp_of_the_current_telegram_message():

@@ -137,6 +137,34 @@ async def test_code_is_found_inside_a_spoiler_entity(scan_env):
     assert [code for code, _d, _r in scan.codes] == ["513425"]
 
 
+async def test_ip_address_is_never_reported_as_a_code(scan_env):
+    client = ServiceClient(
+        [
+            message("New login from 5.19.71.3 at 18:31", minutes_ago=0, message_id=800),
+            message("Login code: 271233. Do not give this code to anyone", minutes_ago=1, message_id=799),
+        ]
+    )
+    use_client(scan_env, client)
+
+    scan = await func.recent_otp_codes(telethon_session())
+
+    assert [code for code, _d, _r in scan.codes] == ["271233"]
+
+
+async def test_keyword_code_beats_a_newer_loose_number(scan_env):
+    client = ServiceClient(
+        [
+            message("Security notice: session id 768194 ended", minutes_ago=0, message_id=900),
+            message("Login code: 271233. Do not give this code to anyone", minutes_ago=5, message_id=880),
+        ]
+    )
+    use_client(scan_env, client)
+
+    scan = await func.recent_otp_codes(telethon_session())
+
+    assert [code for code, _d, _r in scan.codes] == ["271233"]
+
+
 async def test_duplicate_codes_are_reported_once(scan_env):
     client = ServiceClient(
         [
