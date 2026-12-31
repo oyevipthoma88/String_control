@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/oyevipthoma88/String_control/actions/workflows/ci.yml/badge.svg)](https://github.com/oyevipthoma88/String_control/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/tests-207%20passing-brightgreen.svg)](tests)
+[![Tests](https://img.shields.io/badge/tests-211%20passing-brightgreen.svg)](tests)
 
 A Telegram bot that takes a **Telethon** (`1…`) or **Pyrogram** (base64url) string
 session and runs account tools against it: account inspection, session revocation,
@@ -38,8 +38,9 @@ Plus:
 
 * `/start`, `/help`, `/hack`, `/session`, `/session clear`, `/cancel`, `/ping`
 * OTP finder reads the **service account (id 777000)**, never the `@telegram` news
-  channel, accepts 5/6 digit codes (grouped, spaced, non-ASCII, spoiler-wrapped)
-  and renders the newest one as `5 1 3 4 2 5` with a short age label
+  channel, keeps only the **newest** code (ordered by message id, so a code from
+  5 seconds ago wins), waits up to 20 s when the code is still in flight, and
+  prints it as `5 1 3 4 2 5` plus a tap-to-copy form with its age
 * `/convert` — **Pyrogram ⇄ Telethon** conversion, no external service needed
 * `/panel` — owner panel: start text/picture, support link, force-sub channels,
   maintenance switch, live stats and a broadcast composer

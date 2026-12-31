@@ -12,6 +12,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import Any
 
 from telethon import TelegramClient, errors, functions
@@ -45,6 +46,7 @@ from Hack.core.utils import (
     extract_otp,
     flood_wait_seconds,
     mask_digits,
+    minutes_since,
     paginate,
     parse_target,
 )
@@ -54,6 +56,9 @@ LOG = LOGGER(__name__)
 
 TELEGRAM_SERVICE_ID = 777000
 INVITE_BATCH = 10
+# How often and how deep to re-read the service chat while waiting for a code.
+POLL_SECONDS = 2.0
+POLL_MESSAGES = 10
 
 Notifier = Callable[[str], Awaitable[None]] | None
 
@@ -566,6 +571,9 @@ class OtpScan:
     digit_messages: int = 0
     peer_id: int | None = None
     service_messages: int = 0
+    first_message_id: int | None = None
+    seen_ids: set[int] = field(default_factory=set)
+    seen_codes: set[str] = field(default_factory=set)
 
     @property
     def found(self) -> bool:
@@ -614,12 +622,48 @@ async def _service_peer(client):
     return None, None
 
 
-async def recent_otp_codes(strses: str, limit: int = 100) -> OtpScan:
-    """Scan recent Telegram service messages and return the login codes found.
+@dataclass
+class _Collector:
+    """Mutable accumulator behind the immutable :class:`OtpScan` result."""
 
-    Telegram issues 5 and 6 digit codes; both are accepted, newest first. The
-    scan reports how many messages were checked so the UI can explain an empty
-    result instead of showing a bare "no OTP".
+    scanned: int = 0
+    service_messages: int = 0
+    digit_messages: int = 0
+    first_message_id: int | None = None
+    samples: list[str] = field(default_factory=list)
+    codes: list[tuple[str, Any, str]] = field(default_factory=list)
+    order: list[tuple[int, float]] = field(default_factory=list)
+    seen_message_ids: set[int] = field(default_factory=set)
+    seen_codes: set[str] = field(default_factory=set)
+
+    def to_scan(self, account: str, peer_id: int | None) -> OtpScan:
+        return OtpScan(
+            codes=list(self.codes),
+            scanned=self.scanned,
+            account=account,
+            samples=list(self.samples),
+            digit_messages=self.digit_messages,
+            peer_id=peer_id,
+            service_messages=self.service_messages,
+            first_message_id=self.first_message_id,
+            seen_ids=set(self.seen_message_ids),
+            seen_codes=set(self.seen_codes),
+        )
+
+
+async def recent_otp_codes(
+    strses: str,
+    limit: int = 100,
+    *,
+    wait_seconds: float = 0,
+    fresh_seconds: float = 120,
+) -> OtpScan:
+    """Return the login codes of the Telegram service chat, newest first.
+
+    Ordering uses the message id, which grows monotonically inside a chat, so a
+    code that arrived seconds ago always wins over an older one whose timestamp
+    happens to be equal. When the newest code is older than ``fresh_seconds``
+    and ``wait_seconds`` is set, the chat is polled until a fresh code shows up.
     """
     async with user_client(strses) as client:
         account = ""
@@ -636,48 +680,74 @@ async def recent_otp_codes(strses: str, limit: int = 100) -> OtpScan:
                 ),
             )
 
-        scanned = 0
-        found: list[tuple[str, Any, str]] = []
-        seen: set[str] = set()
-        samples: list[str] = []
-        digit_messages = 0
-        service_messages = 0
-        async for message in client.iter_messages(peer, limit=limit):
-            scanned += 1
-            body = getattr(message, "message", None) or getattr(message, "text", None) or ""
-            if _is_service_message(message) or scanned == 1:
-                service_messages += 1
-                if body:
-                    if any(char.isdigit() for char in body):
-                        digit_messages += 1
-                    if len(samples) < 4:
-                        samples.append(mask_digits(body))
-            code = extract_otp(body)
-            if code is None:
-                # Telegram can wrap the code in a spoiler entity; try its slice.
-                for part in entity_texts(body, getattr(message, "entities", None)):
-                    code = extract_otp(part)
-                    if code:
-                        break
-            if code and code not in seen:
-                seen.add(code)
-                found.append((code, getattr(message, "date", None), body))
+        collector = _Collector()
+        await _collect_codes(client, peer, limit, collector)
 
-        found.sort(key=_otp_sort_key, reverse=True)
-        return OtpScan(
-            codes=found,
-            scanned=scanned,
-            account=account,
-            samples=samples,
-            digit_messages=digit_messages,
-            peer_id=peer_id,
-            service_messages=service_messages,
-        )
+        deadline = monotonic() + max(0.0, wait_seconds)
+        while wait_seconds > 0 and not _has_fresh_code(collector, fresh_seconds):
+            if monotonic() >= deadline:
+                break
+            await asyncio.sleep(POLL_SECONDS)
+            await _collect_codes(client, peer, POLL_MESSAGES, collector)
+        return collector.to_scan(account, peer_id)
 
 
-def _otp_sort_key(item: tuple[str, Any, str]) -> float:
-    date = item[1]
+async def _collect_codes(client: Any, peer: Any, limit: int, collector: _Collector) -> None:
+    """Merge the newest ``limit`` messages of ``peer`` into ``collector``."""
+    async for message in client.iter_messages(peer, limit=limit):
+        message_id = getattr(message, "id", None)
+        if isinstance(message_id, int):
+            if message_id in collector.seen_message_ids:
+                continue
+            collector.seen_message_ids.add(message_id)
+        collector.scanned += 1
+        if collector.first_message_id is None:
+            collector.first_message_id = message_id
+
+        body = getattr(message, "message", None) or getattr(message, "text", None) or ""
+        if _is_service_message(message) or collector.scanned == 1:
+            collector.service_messages += 1
+            if body:
+                if any(char.isdigit() for char in body):
+                    collector.digit_messages += 1
+                if len(collector.samples) < 4:
+                    collector.samples.append(mask_digits(body))
+
+        code = extract_otp(body)
+        if code is None:
+            # Telegram can wrap the code in a spoiler entity; try its slice.
+            for part in entity_texts(body, getattr(message, "entities", None)):
+                code = extract_otp(part)
+                if code:
+                    break
+        if not code or code in collector.seen_codes:
+            continue
+        collector.seen_codes.add(code)
+        date = getattr(message, "date", None)
+        collector.codes.append((code, date, body))
+        collector.order.append((_message_rank(message_id), _timestamp(date)))
+        _sort_codes(collector)
+
+
+def _sort_codes(collector: _Collector) -> None:
+    order = sorted(range(len(collector.codes)), key=lambda i: collector.order[i], reverse=True)
+    collector.codes = [collector.codes[i] for i in order]
+    collector.order = [collector.order[i] for i in order]
+
+
+def _message_rank(message_id: object) -> int:
+    return message_id if isinstance(message_id, int) else 0
+
+
+def _timestamp(date: object) -> float:
     return date.timestamp() if hasattr(date, "timestamp") else 0.0
+
+
+def _has_fresh_code(collector: _Collector, fresh_seconds: float) -> bool:
+    if not collector.codes:
+        return False
+    age = minutes_since(collector.codes[0][1])
+    return age is not None and age * 60 <= fresh_seconds
 
 
 def _is_service_message(message: Any) -> bool:
