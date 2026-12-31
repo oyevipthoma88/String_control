@@ -153,6 +153,28 @@ def test_entity_texts_slices_utf16_offsets():
     assert utils.entity_texts(text, None) == []
 
 
+def test_spaced_digits_renders_readable_code():
+    assert utils.spaced_digits("513425") == "5 1 3 4 2 5"
+    assert utils.spaced_digits(None) == ""
+    assert utils.spaced_digits("code 513425") == "5 1 3 4 2 5"
+
+
+def test_relative_time_and_minutes_since():
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    assert utils.minutes_since(now - timedelta(seconds=30), now) == 0.5
+    assert utils.minutes_since(now + timedelta(minutes=5), now) == 0.0
+    assert utils.minutes_since("nope", now) is None
+
+    assert utils.relative_time(now, now) == "just now"
+    assert utils.relative_time(now - timedelta(minutes=2), now) == "2 min ago"
+    assert utils.relative_time(now - timedelta(hours=3), now) == "3 h ago"
+    assert utils.relative_time(now - timedelta(days=4), now) == "4 d ago"
+    assert utils.relative_time(now - timedelta(days=90), now) == "2025-10-03"
+    assert utils.relative_time(None) == "unknown time"
+
+
 def test_mask_digits_keeps_shape_only():
     assert utils.mask_digits("Login code: 481920") == "Login code: ######"
     assert utils.mask_digits(None) == ""
