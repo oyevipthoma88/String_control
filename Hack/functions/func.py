@@ -49,6 +49,7 @@ from Hack.core.utils import (
     minutes_since,
     paginate,
     parse_target,
+    strict_otp,
 )
 from logger import LOGGER
 
@@ -633,12 +634,18 @@ class _Collector:
     samples: list[str] = field(default_factory=list)
     codes: list[tuple[str, Any, str]] = field(default_factory=list)
     order: list[tuple[int, float]] = field(default_factory=list)
+    strict: list[bool] = field(default_factory=list)
     seen_message_ids: set[int] = field(default_factory=set)
     seen_codes: set[str] = field(default_factory=set)
 
     def to_scan(self, account: str, peer_id: int | None) -> OtpScan:
+        codes = list(self.codes)
+        if any(self.strict):
+            # A real "Login code: 123456" beats loose numbers found elsewhere.
+            pairs = zip(codes, self.strict, strict=True)
+            codes = [code for code, strict in pairs if strict]
         return OtpScan(
-            codes=list(self.codes),
+            codes=codes,
             scanned=self.scanned,
             account=account,
             samples=list(self.samples),
@@ -713,19 +720,21 @@ async def _collect_codes(client: Any, peer: Any, limit: int, collector: _Collect
                 if len(collector.samples) < 4:
                     collector.samples.append(mask_digits(body))
 
-        code = extract_otp(body)
-        if code is None:
+        strict = strict_otp(body)
+        if strict is None:
             # Telegram can wrap the code in a spoiler entity; try its slice.
             for part in entity_texts(body, getattr(message, "entities", None)):
-                code = extract_otp(part)
-                if code:
+                strict = strict_otp(part)
+                if strict:
                     break
+        code = strict or extract_otp(body)
         if not code or code in collector.seen_codes:
             continue
         collector.seen_codes.add(code)
         date = getattr(message, "date", None)
         collector.codes.append((code, date, body))
         collector.order.append((_message_rank(message_id), _timestamp(date)))
+        collector.strict.append(bool(strict))
         _sort_codes(collector)
 
 
@@ -733,6 +742,7 @@ def _sort_codes(collector: _Collector) -> None:
     order = sorted(range(len(collector.codes)), key=lambda i: collector.order[i], reverse=True)
     collector.codes = [collector.codes[i] for i in order]
     collector.order = [collector.order[i] for i in order]
+    collector.strict = [collector.strict[i] for i in order]
 
 
 def _message_rank(message_id: object) -> int:
