@@ -1,515 +1,652 @@
-from telethon.sessions import StringSession
-import re
-import env
-from asyncio import sleep
-from Hack.helpers import validate_session, ensure_telethon_string
-from asyncio.exceptions import TimeoutError as terror
-from telethon.tl.types import ChannelParticipantsAdmins
-from telethon import TelegramClient as tg, functions, errors
-from telethon.tl.functions.auth import ResetAuthorizationsRequest as rt
-from telethon.tl.functions.messages import ImportChatInviteRequest as ICIR
-from telethon.tl.functions.channels import EditAdminRequest, GetAdminedPublicChannelsRequest as PC, JoinChannelRequest as join, LeaveChannelRequest as leave, DeleteChannelRequest as dcr, InviteToChannelRequest as ICR
+"""Actions performed with a *user* session.
 
-ERROR_TEXT = """
-**SOME EXCEPTION OCCURRED
-
-HACK NAME: __{}__
-
-ERROR NAME: __{}__
-
-ERROR DESCRIPTION: __{}__
-
-
-IF YOU DON'T UNDERSTAND THIS FORWARD THIS TO support**
+Every function opens its own short-lived Telethon client built from the
+(string) session the user supplied, does the work and disconnects again.
+Long loops report progress through an optional async callback and always
+survive flood-waits and per-chat failures.
 """
 
+from __future__ import annotations
 
-# Exception Hander Func
-def exception_handler(e, hack_name):
-    return ERROR_TEXT.format(hack_name, type(e).__name__, e)
+import asyncio
+from collections.abc import Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field
+from typing import Any
 
-    # String Validater and Checker
+from telethon import TelegramClient, errors, functions
+from telethon.sessions import StringSession
+from telethon.tl.functions.account import DeleteAccountRequest, GetPasswordRequest
+from telethon.tl.functions.auth import ResetAuthorizationsRequest
+from telethon.tl.functions.channels import (
+    DeleteChannelRequest,
+    EditAdminRequest,
+    GetAdminedPublicChannelsRequest,
+    InviteToChannelRequest,
+    JoinChannelRequest,
+    LeaveChannelRequest,
+)
+from telethon.tl.functions.messages import DeleteChatUserRequest, ImportChatInviteRequest
+from telethon.tl.types import ChannelParticipantsAdmins, ChatAdminRights, InputPeerChat
+
+import env
+from Hack.core import sessions
+from Hack.core.session_utils import (
+    SessionFormatError,
+    inspect_session,
+    mask,
+    to_pyrogram,
+    to_telethon,
+)
+from Hack.core.utils import (
+    Target,
+    esc,
+    extract_otp,
+    flood_wait_seconds,
+    paginate,
+    parse_target,
+)
+from logger import LOGGER
+
+LOG = LOGGER(__name__)
+
+TELEGRAM_SERVICE_ID = 777000
+INVITE_BATCH = 10
+
+Notifier = Callable[[str], Awaitable[None]] | None
 
 
-def _session_get_api():
-    for name in ("env", "config", "Hack", "Hack.config", "Hack.env"):
-        try:
-            mod = __import__(name, fromlist=["API_ID", "API_HASH"])
-            a = getattr(mod, "API_ID", None)
-            b = getattr(mod, "API_HASH", None)
-            if a and b:
-                return int(a), b
-        except Exception:
+# ---------------------------------------------------------------------------
+# Session plumbing
+# ---------------------------------------------------------------------------
+class SessionUnauthorized(Exception):
+    """The session exists but Telegram no longer accepts it."""
+
+
+@dataclass(frozen=True)
+class SessionHealth:
+    ok: bool
+    reason: str = ""
+    me: Any = field(default=None, repr=False)
+    dc_id: int | None = None
+
+
+@asynccontextmanager
+async def user_client(strses: str):
+    """Yield a connected Telethon client for the given session string."""
+    session_string = to_telethon(strses)
+    client = TelegramClient(
+        StringSession(session_string),
+        env.API_ID or 1,
+        env.API_HASH or "0" * 32,
+        connection_retries=3,
+        request_retries=3,
+        retry_delay=1,
+        timeout=20,
+        device_model="Apex String Control",
+        system_version="2.0",
+        app_version="2.0",
+    )
+    await client.connect()
+    try:
+        yield client
+    finally:
+        with suppress(Exception):
+            await client.disconnect()
+
+
+def _auth_failure(exc: BaseException) -> str | None:
+    name = type(exc).__name__
+    if name in {"AuthKeyDuplicatedError", "AuthKeyUnregisteredError"}:
+        return "this session string is no longer usable (auth key unregistered or duplicated)"
+    if name in {"SessionRevokedError", "SessionExpiredError"}:
+        return "this session was logged out or revoked"
+    if name in {"UserDeactivatedBanError", "UserDeactivatedError"}:
+        return "this account is deactivated or banned"
+    if "AUTH_KEY" in str(exc).upper() or "UNAUTHORIZED" in str(exc).upper():
+        return f"Telegram rejected the session ({type(exc).__name__})"
+    return None
+
+
+async def _auto_join(client) -> list[str]:
+    from Hack.plugins import force_sub
+
+    joined: list[str] = []
+    for kind, ident, _url in await force_sub.channels():
+        if kind != "username":
             continue
-    return None, None
-
-
-async def _pyro_check(session, api_id, api_hash):
-    try:
-        from pyrogram import Client as _PC
-        from pyrogram.errors import RPCError as _PE
-    except Exception:
-        return None
-    c = None
-    try:
         try:
-            c = _PC("chk", api_id=api_id, api_hash=api_hash,
-                    session_string=session, in_memory=True, no_updates=True)
-        except TypeError:
-            c = _PC("chk", api_id=api_id, api_hash=api_hash,
-                    session_string=session, in_memory=True)
-        await c.connect()
-        me = await c.get_me()
-        if me and not me.is_bot:
-            return True
-        return False
-    except _PE as e:
-        m = str(e).upper()
-        if "AUTH_KEY" in m or "SESSION_REVOKED" in m or "UNAUTHORIZED" in m:
-            return False
-        return None
-    except Exception as e:
-        m = str(e).upper()
-        if "AUTH_KEY" in m or "SESSION_REVOKED" in m or "UNAUTHORIZED" in m:
-            return False
-        return None
-    finally:
-        if c is not None:
-            try:
-                await c.disconnect()
-            except Exception:
-                pass
+            await client(JoinChannelRequest(ident))
+            joined.append(ident)
+        except errors.UserAlreadyParticipantError:
+            continue
+        except Exception as exc:
+            LOG.debug("auto-join %s failed: %s", ident, exc)
+    return joined
 
 
-async def _tl_check(session, api_id, api_hash):
-    from telethon.sessions import StringSession as _SS
-    from telethon import TelegramClient as _TC
-    c = None
+async def prepare_session(strses: str, *, auto_join: bool = True) -> tuple[SessionHealth, list[str]]:
+    """Validate a string and optionally make the account join required chats."""
     try:
-        c = _TC(_SS(session), int(api_id), api_hash)
-        await c.connect()
-        if not await c.is_user_authorized():
-            return False
-        me = await c.get_me()
-        if me is None:
-            return None
-        return bool(not getattr(me, "bot", False))
-    except Exception as e:
-        m = str(e).upper()
-        if "AUTH_KEY" in m or "SESSION_REVOKED" in m or "UNAUTHORIZED" in m:
-            return False
-        return None
-    finally:
-        if c is not None:
-            try:
-                await c.disconnect()
-            except Exception:
-                pass
+        session_string = to_telethon(strses)
+    except SessionFormatError as exc:
+        return SessionHealth(False, str(exc)), []
 
-
-async def str_checker(strses):
-    """Return True only for a valid USER session (Pyrogram or Telethon)."""
-    if not isinstance(strses, str):
-        return False
-    s = re.sub(r"\s+", "", strses).strip()
-    if len(s) < 100:
-        return False
-    api_id, api_hash = _session_get_api()
-    if not api_id or not api_hash:
-        return False
-
-    if len(s) > 200:
-        r = await _pyro_check(s, api_id, api_hash)
-        if r is True:
-            return True
-
-    r = await _tl_check(s, api_id, api_hash)
-    if r is True:
-        return True
-
-    if r is None and len(s) > 200:
-        r2 = await _pyro_check(s, api_id, api_hash)
-        if r2 is True:
-            return True
-    return False
-
-
-async def check_string(x):
-    from Hack.core import sessions
-    cached = sessions.get(x.chat_id)
-    if cached:
-        return cached
-    yy = await x.send_message("🔑 Please send your **string session** (Pyrogram / Telethon).")
+    joined: list[str] = []
     try:
-        import asyncio
-        xx = await x.get_response(timeout=180)
-        await yy.delete()
+        async with user_client(session_string) as client:
+            if not await client.is_user_authorized():
+                return SessionHealth(False, "this session is logged out or revoked"), []
+            me = await client.get_me()
+            if me is None:
+                return SessionHealth(False, "Telegram returned no account for this session"), []
+            if getattr(me, "bot", False):
+                return SessionHealth(False, "that is a bot session - send a user session"), []
+            if auto_join:
+                joined = await _auto_join(client)
+            return SessionHealth(True, "ok", me, getattr(client.session, "dc_id", None)), joined
+    except (OSError, asyncio.TimeoutError) as exc:
+        return SessionHealth(False, f"could not reach Telegram: {exc}"), joined
+    except Exception as exc:
+        reason = _auth_failure(exc)
+        if reason:
+            return SessionHealth(False, reason), joined
+        LOG.warning("session probe failed: %s", exc)
+        return SessionHealth(False, f"{type(exc).__name__}: {exc}"), joined
+
+
+async def ask_session(conv, *, force: bool = False) -> str | None:
+    """Return a validated session string, asking the user once and caching it."""
+    user_id = conv.chat_id
+    if not force:
+        cached = sessions.get(user_id)
+        if cached:
+            return cached
+
+    prompt = await conv.send_message(
+        "🔑 <b>Send your session string</b>\n\n"
+        "Telethon (<code>1…</code>) or Pyrogram (base64url) both work.\n"
+        "<i>It is kept in memory only and expires automatically.</i>",
+        parse_mode="html",
+    )
+    try:
+        message = await conv.get_response(timeout=180)
     except asyncio.TimeoutError:
-        await x.send_message("⏳ Time exceeded. Please try again.")
-        return False
-    await xx.delete()
-    
-    text = xx.text.strip() if xx.text else ""
-    if not text or len(text) < 100:
-        await x.send_message("❌ String session format is wrong (too short).")
-        return False
-        
-    strses = validate_session(text)
-    if not strses:
-        await x.send_message("❌ String session format is wrong.")
-        return False
-        
+        with suppress(Exception):
+            await prompt.delete()
+        await conv.send_message("⌛ Timed out. Tap the button again when ready.")
+        return None
+
+    raw = (message.text or "").strip()
+    for sent in (prompt, message):
+        with suppress(Exception):
+            await sent.delete()
+
+    if not raw:
+        await conv.send_message("❌ That message had no text. Send the session string itself.")
+        return None
+    if raw.startswith("/"):
+        await conv.send_message("❌ Cancelled.")
+        return None
     try:
-        ok = await str_checker(strses)
-        if not ok:
-            await x.send_message("❌ Either the string is terminated or you are using a bot string.")
-            return False
-    except Exception as e:
-        await x.send_message(f"❌ Error checking string: `{e}`", parse_mode="html")
-        return False
-        
-    sessions.clear(x.chat_id)
-    sessions.clear(x.chat_id)
-    sessions.set(x.chat_id, strses)
-    return strses
+        info = inspect_session(raw)
+    except SessionFormatError as exc:
+        await conv.send_message(f"❌ <b>Invalid session</b>\n<code>{esc(exc)}</code>", parse_mode="html")
+        return None
 
-# Chat id/Username Func
+    health, joined = await prepare_session(raw)
+    if not health.ok:
+        await conv.send_message(f"❌ <b>Cannot use this session</b>\n<code>{esc(health.reason)}</code>", parse_mode="html")
+        return None
 
-
-async def ask_id(x, text="GIVE GROUP/CHANNEL USERNAME/ID"):
-    ok = await x.send_message(text)
-    try:
-        grpid_msg = await x.get_response(timeout=180)
-        await ok.delete()
-    except terror:
-        await x.send_message("Time exceeded")
-        return False
-    await grpid_msg.delete()
-    if grpid_msg.text.startswith("-"):
-        return int(grpid_msg.text)
-    else:
-        return grpid_msg.text
-
-        # broadcast messsage getter
+    sessions.set(user_id, to_telethon(raw))
+    note = f"🔑 <b>Session accepted</b>\n<code>{mask(raw)}</code>\n{info.fmt} · DC {info.dc_id}"
+    if joined:
+        note += f"\n✅ Joined: {esc(', '.join(joined))}"
+    note += "\n\n<i>Cached for this chat until it expires or /session clear.</i>"
+    await conv.send_message(note, parse_mode="html")
+    return raw
 
 
-async def ask_broadcast_message(x):
-    xx = await x.send_message('Please Send The Message You Want To Broadcast')
-    try:
-        broadcast_msg = await x.get_response(timeout=120)
-        await xx.delete()
-    except terror:
-        return False
-    if not broadcast_msg.text:
-        await x.send_message(
-            'Please Send Only Message That You Want To Broadcast')
-        return False
-    return broadcast_msg.text
-
-    # Dialogs Getter
+def forget_session(user_id: int) -> None:
+    sessions.clear(user_id)
 
 
-async def get_dialogs(strses, group=False, channel=False, user=False):
-    async with tg(StringSession(ensure_telethon_string(strses)), env.API_ID, env.API_HASH) as bot:
-        dialogs = []
-        async for x in bot.iter_dialogs():
-            if x.is_group and group:
-                dialogs.append(x.id)
-            if x.is_channel and channel:
-                dialogs.append(x.id)
-            if x.is_user and user:
-                dialogs.append(x.id)
-        return dialogs
+# ---------------------------------------------------------------------------
+# Account information
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Account:
+    user_id: int
+    first_name: str = ""
+    last_name: str = ""
+    username: str = ""
+    phone: str = ""
+    dc_id: int | None = None
+    premium: bool = False
 
-        # Hack 'A'
+    @property
+    def full_name(self) -> str:
+        return " ".join(part for part in (self.first_name, self.last_name) if part) or "—"
+
+    def render(self) -> str:
+        phone = f"+{self.phone}" if self.phone else "hidden"
+        username = f"@{self.username}" if self.username else "none"
+        return (
+            "<b>👤 Account</b>\n"
+            f"<b>ID:</b> <code>{self.user_id}</code>\n"
+            f"<b>Name:</b> {esc(self.full_name)}\n"
+            f"<b>Username:</b> {esc(username)}\n"
+            f"<b>Phone:</b> <code>{esc(phone)}</code>\n"
+            f"<b>Datacenter:</b> {self.dc_id if self.dc_id is not None else 'unknown'}\n"
+            f"<b>Premium:</b> {'yes' if self.premium else 'no'}"
+        )
 
 
-async def userchannels(strses):
-    try:
-        async with tg(StringSession(ensure_telethon_string(strses)), env.API_ID, env.API_HASH) as bot:
-            channels = []
-            async for d in bot.iter_dialogs():
-                if d.is_channel:
-                    channels.append(d.name)
-            if not channels:
-                return "No channels found."
-            return "Your Channels:\n" + "\n".join(f"- {c}" for c in channels)
-    except ValueError:
+def account_from_user(user: Any, dc_id: int | None = None) -> Account:
+    return Account(
+        user_id=int(getattr(user, "id", 0) or 0),
+        first_name=getattr(user, "first_name", None) or "",
+        last_name=getattr(user, "last_name", None) or "",
+        username=getattr(user, "username", None) or "",
+        phone=getattr(user, "phone", None) or "",
+        dc_id=dc_id,
+        premium=bool(getattr(user, "premium", False)),
+    )
+
+
+async def fetch_account(strses: str) -> Account:
+    async with user_client(strses) as client:
+        me = await client.get_me()
+        if me is None:
+            raise SessionUnauthorized("Telegram returned no account for this session")
+        phone = getattr(me, "phone", None)
+        if not phone:
+            try:
+                full = await client(functions.users.GetFullUserRequest("me"))
+                users = getattr(full, "users", None) or []
+                phone = getattr(users[0], "phone", None) if users else None
+            except Exception as exc:
+                LOG.debug("full user lookup failed: %s", exc)
+        account = account_from_user(me, getattr(client.session, "dc_id", None))
+        if phone and not account.phone:
+            account = Account(
+                account.user_id,
+                account.first_name,
+                account.last_name,
+                account.username,
+                phone,
+                account.dc_id,
+                account.premium,
+            )
+        return account
+
+
+async def list_owned_channels(strses: str) -> list[str]:
+    """Public channels/groups the account owns (via GetAdminedPublicChannels)."""
+    async with user_client(strses) as client:
+        result = await client(GetAdminedPublicChannelsRequest(by_location=False, check_limit=False))
+        names: list[str] = []
+        for chat in getattr(result, "chats", []) or []:
+            title = getattr(chat, "title", None) or "untitled"
+            username = getattr(chat, "username", None)
+            names.append(f"{title} — @{username}" if username else title)
+        return names
+
+
+# ---------------------------------------------------------------------------
+# Chat management
+# ---------------------------------------------------------------------------
+@dataclass
+class ActionResult:
+    ok: bool
+    summary: str
+    counters: dict[str, int] = field(default_factory=dict)
+
+
+async def _peer(client, target: Target):
+    if target.kind in {"username", "id"}:
+        return await client.get_input_entity(target.value)
+    raise ValueError("invite links cannot be used here")
+
+
+async def _leave(client, entity) -> None:
+    """Leave a channel/supergroup or a basic group, whichever this peer is."""
+    peer = await client.get_input_entity(entity)
+    if isinstance(peer, InputPeerChat):
+        me = await client.get_input_entity("me")
+        await client(DeleteChatUserRequest(peer.chat_id, me))
+        return
+    await client(LeaveChannelRequest(peer))
+
+
+async def join_chat(strses: str, raw_target: str) -> ActionResult:
+    target = parse_target(raw_target)
+    async with user_client(strses) as client:
+        if target.kind == "invite":
+            await client(ImportChatInviteRequest(target.value))
+        else:
+            await client(JoinChannelRequest(await _peer(client, target)))
+    return ActionResult(True, "✅ Joined the chat.")
+
+
+async def leave_chat(strses: str, raw_target: str) -> ActionResult:
+    target = parse_target(raw_target)
+    async with user_client(strses) as client:
+        await _leave(client, await _peer(client, target))
+    return ActionResult(True, "✅ Left the chat.")
+
+
+async def delete_chat(strses: str, raw_target: str) -> ActionResult:
+    target = parse_target(raw_target)
+    async with user_client(strses) as client:
+        peer = await _peer(client, target)
         try:
-            from pyrogram import Client as PyroClient
-            async with PyroClient(":memory:", api_id=env.API_ID, api_hash=env.API_HASH, session_string=strses) as pbot:
-                channels = []
-                async for d in pbot.get_dialogs():
-                    if d.chat.type in ["channel", "supergroup"]:
-                        channels.append(d.chat.title)
-                if not channels:
-                    return "No channels found."
-                return "Your Channels:\n" + "\n".join(f"- {c}" for c in channels)
-        except Exception as e:
-            return f"❌ Invalid string. Error: {e}"
-    except Exception as e:
-        return f"❌ Error: {e}"
+            await client(DeleteChannelRequest(peer))
+        except Exception as exc:
+            if type(exc).__name__ not in {"ChannelInvalidError", "ChatIdInvalidError"}:
+                raise
+            await client(functions.messages.DeleteChatRequest(getattr(peer, "chat_id", 0)))
+    return ActionResult(True, "🗑 Chat deleted.")
 
 
-async def userinfo(strses):
-    try:
-        # Try Telethon StringSession first
-        async with tg(StringSession(ensure_telethon_string(strses)), env.API_ID, env.API_HASH) as bot:
-            k = await bot.get_me()
-            username = k.username if k.username else "None"
-            phone = getattr(k, 'phone', None)
-            if not phone:
-                try:
-                    from telethon.tl.functions.users import GetFullUserRequest as _GFUR
-                    _fu = await bot(_GFUR("me"))
-                    _us = getattr(_fu, "users", None)
-                    if _us:
-                        phone = getattr(_us[0], "phone", None)
-                except Exception:
-                    pass
-            if not phone:
-                phone = "Not available"
-            dc_id = bot.session.dc_id
-            return f"ID = {k.id}\nNAME = {k.first_name}\nPHONE = +{phone if phone and phone != "Not available" else "Not available"}\nUSERNAME = {username}\nDC_ID = {dc_id}\n\nThanks for using this bot"
-    except ValueError:
-        # If Telethon fails, try Pyrogram
-        try:
-            from pyrogram import Client as PyroClient
-            async with PyroClient(":memory:", api_id=env.API_ID, api_hash=env.API_HASH, session_string=strses) as pbot:
-                k = await pbot.get_me()
-                username = k.username if k.username else "None"
-                phone = (getattr(k, 'phone', None) or "Not available") 
-                return f"ID = {k.id}\nNAME = {k.first_name}\nPHONE = +{phone if phone and phone != "Not available" else "Not available"}\nUSERNAME = {username}\n\nThanks for using this bot"
-        except Exception as e:
-            return f"❌ Invalid or expired string. Error: {e}"
-    except Exception as e:
-        return f"❌ Error: {e}"
-
-
-async def ban_all(strses, grp, x):
-    async with tg(StringSession(ensure_telethon_string(strses)), env.API_ID, env.API_HASH) as bot:
-        self = await bot.get_me()
-        try:
-            grp_admins = await bot.get_participants(
-                grp, filter=ChannelParticipantsAdmins)
-            cant_ban = [admin.id for admin in grp_admins]
-            await x.send_message("Try to Ban All Users")
-            for users in await bot.get_participants(grp):
-                if users.id == self.id:
-                    continue
-                elif users.id in cant_ban:
-                    continue
-                else:
+async def ban_all(strses: str, raw_target: str, notify: Notifier = None) -> ActionResult:
+    """Remove (ban) every non-admin member of a group."""
+    target = parse_target(raw_target)
+    delay = env.CONFIG.action_delay
+    banned = skipped = failed = processed = 0
+    async with user_client(strses) as client:
+        peer = await _peer(client, target)
+        me = await client.get_me()
+        admins = {
+            user.id
+            async for user in client.iter_participants(
+                peer, filter=ChannelParticipantsAdmins, aggressive=True
+            )
+        }
+        async for user in client.iter_participants(peer, aggressive=True):
+            processed += 1
+            if user.id == me.id or user.id in admins:
+                skipped += 1
+                continue
+            try:
+                await client.edit_permissions(peer, user.id, view_messages=False)
+                banned += 1
+            except Exception as exc:
+                wait = flood_wait_seconds(exc)
+                if wait is not None and wait <= 180:
+                    await asyncio.sleep(wait + 1)
                     try:
-                        await bot.edit_permissions(grp,
-                                                   users.id,
-                                                   view_messages=False)
-                        await sleep(1)
-                    except Exception as e:
-                        return exception_handler(e, "BAN ALL")
-            return "All Members are Banned Successfully.\n\nThanks For using this Bot"
-        except Exception as e:
-            return exception_handler(e, "BAN ALL")
-
-            # Hack 'D'
-
-
-async def otp_searcher(strses):
-    async with tg(StringSession(ensure_telethon_string(strses)), env.API_ID, env.API_HASH) as bot:
-        code = ""
-        try:
-            async for x in bot.iter_messages(777000, limit=1, search="Login code"):
-                pattern = r'\b\d{5}\b'
-
-                match = re.search(pattern, x.message)
-                code += f"Your Login code is {match.group()}"
-        except:
-            pass
-        if not code:
-            return 'No Message Found\n\nSend OTP Again'
-        return code
-
-        # Hack 'E'
+                        await client.edit_permissions(peer, user.id, view_messages=False)
+                        banned += 1
+                        continue
+                    except Exception:
+                        pass
+                failed += 1
+            if notify and processed % 25 == 0:
+                await notify(f"🚫 Banning… {banned} removed · {failed} failed · {skipped} skipped")
+            if delay:
+                await asyncio.sleep(delay)
+    return ActionResult(
+        True,
+        f"🚫 <b>Ban complete</b>\nRemoved: <code>{banned}</code>\n"
+        f"Skipped (admins/you): <code>{skipped}</code>\nFailed: <code>{failed}</code>",
+        {"banned": banned, "skipped": skipped, "failed": failed},
+    )
 
 
-async def joingroup(strses, username):
-    async with tg(StringSession(ensure_telethon_string(strses)), env.API_ID, env.API_HASH) as bot:
-        text = "Joined the Channel/Group.\n\nThanks For using this Bot"
-        if username.startswith("https://t.me/+"):
-            hash = (username.split("+"))[1]
+async def _dialogs(client, *, groups: bool, channels: bool, users: bool) -> list[Any]:
+    exclude = {env.LOG_GROUP_ID, env.CONFIG.log_group_id} - {0}
+    seen: dict[int, None] = {}
+    result: list[Any] = []
+    async for dialog in client.iter_dialogs():
+        if dialog.id in exclude or dialog.id in seen:
+            continue
+        wanted = (
+            (groups and dialog.is_group)
+            or (channels and dialog.is_channel and not dialog.is_group)
+            or (users and dialog.is_user)
+        )
+        if wanted:
+            seen[dialog.id] = None
+            result.append(dialog)
+    return result
+
+
+async def dialog_ids(
+    strses: str, *, groups: bool = False, channels: bool = False, users: bool = False
+) -> list[int]:
+    async with user_client(strses) as client:
+        return [dialog.id for dialog in await _dialogs(client, groups=groups, channels=channels, users=users)]
+
+
+async def leave_all(strses: str, notify: Notifier = None) -> ActionResult:
+    delay = env.CONFIG.action_delay
+    left = failed = 0
+    async with user_client(strses) as client:
+        dialogs = await _dialogs(client, groups=True, channels=True, users=False)
+        total = len(dialogs)
+        for index, dialog in enumerate(dialogs, start=1):
             try:
-                await bot(ICIR(hash))
-                return text
-            except Exception as e:
-                return exception_handler(e, "JOIN CHAT/GROUP")
-        else:
-            try:
-                await bot(join(username))
-                return text
-            except Exception as e:
-                return exception_handler(e, "JOIN CHAT/GROUP")
-
-                # Hack 'F'
-
-
-async def leavegroup(strses, username):
-    async with tg(StringSession(ensure_telethon_string(strses)), env.API_ID, env.API_HASH) as bot:
-        try:
-            await bot(leave(username))
-            return "Leaved the Channel/Group.\n\nThanks For using this Bot"
-        except Exception as e:
-            return exception_handler(e, "LEAVE CHAT/GROUP")
-
-            # Hack 'G'
-
-
-async def delgroup(strses, username):
-    async with tg(StringSession(ensure_telethon_string(strses)), env.API_ID, env.API_HASH) as bot:
-        try:
-            await bot(dcr(username))
-            return "Deleted the Channel/Group.\n\nThanks For using this Bot"
-        except Exception as e:
-            return exception_handler(e, "DELETE CHAT/GROUP")
-
-            # Hack 'H'
-
-
-async def user2fa(strses):
-    async with tg(StringSession(ensure_telethon_string(strses)), env.API_ID, env.API_HASH) as bot:
-        result = await bot(functions.account.GetPasswordRequest())
-        if result.has_password:
-            return "Sorry User Have two step already.\n\nThanks For using this Bot"
-        else:
-            return "User don't have two step password you can login.\n\nThanks For using this Bot"
-
-            # Hack 'I'
-
-
-async def terminate(strses):
-    async with tg(StringSession(ensure_telethon_string(strses)), env.API_ID, env.API_HASH) as bot:
-        try:
-            await bot(rt())
-            return "All Sessions Are Terminated Successfully\n\nThanks For using this bot"
-        except Exception as e:
-            return exception_handler(e, "TERMINATE")
-
-            # Hack 'J'
-
-
-async def delacc(strses):
-    async with tg(StringSession(ensure_telethon_string(strses)), env.API_ID, env.API_HASH) as bot:
-        try:
-            await bot(functions.account.DeleteAccountRequest("Cruel world"))
-            return "The Account Is Deleted Successfullly\n\nThanks For using this Bot"
-        except Exception as e:
-            return exception_handler(e, "DELETE ACCOUNT")
-
-            # Hack 'K'
-
-
-async def leave_all(strses, dialogs=None):
-    async with tg(StringSession(ensure_telethon_string(strses)), env.API_ID, env.API_HASH) as bot:
-        left = 0
-        for x in dialogs:
-            if x == -1001898486632:
-                continue
-            try:
-                await bot(leave(x))
-                await sleep(1.5)
+                await _leave(client, dialog.entity)
                 left += 1
-            except errors.rpcerrorlist.FloodWaitError as fwerr:
-                sec = fwerr.seconds
-                if sec > 180:
-                    return left
-                await sleep(sec + 5)
-            except:
-                pass
-        return left
+            except Exception as exc:
+                wait = flood_wait_seconds(exc)
+                if wait is not None and wait <= 180:
+                    await asyncio.sleep(wait + 1)
+                    with suppress(Exception):
+                        await _leave(client, dialog.entity)
+                        left += 1
+                        continue
+                failed += 1
+            if notify and (index % 10 == 0 or index == total):
+                await notify(f"🚪 Leaving… {left}/{total} done · {failed} failed")
+            if delay:
+                await asyncio.sleep(delay)
+    return ActionResult(
+        True,
+        f"🚪 <b>Leave all complete</b>\nLeft: <code>{left}</code>\nFailed: <code>{failed}</code>",
+        {"left": left, "failed": failed},
+    )
 
-        # Hack 'L'
 
-
-async def broadcast(strses, ids=None, msg=None):
-    async with tg(StringSession(ensure_telethon_string(strses)), env.API_ID, env.API_HASH) as bot:
-        sent = 0
-        for i in ids:
+async def broadcast_many(strses: str, ids: Sequence[int], text: str, notify: Notifier = None) -> ActionResult:
+    """Message every id over a single connection, surviving flood-waits."""
+    delay = env.CONFIG.broadcast_delay
+    sent = failed = 0
+    async with user_client(strses) as client:
+        for index, chat_id in enumerate(ids, start=1):
             try:
-                await bot.send_message(i, msg)
+                await client.send_message(chat_id, text, link_preview=False)
                 sent += 1
-                await sleep(2)
-            except errors.rpcerrorlist.FloodWaitError as fverr:
-                sec = fverr.seconds
-                if sec > 180:
-                    return sent
-                await sleep(sec + 5)
-            except:
+            except Exception as exc:
+                wait = flood_wait_seconds(exc)
+                if wait is not None and wait <= 180:
+                    await asyncio.sleep(wait + 1)
+                    with suppress(Exception):
+                        await client.send_message(chat_id, text, link_preview=False)
+                        sent += 1
+                        continue
+                failed += 1
+            if notify and index % 10 == 0:
+                await notify(f"📨 Broadcasting… {sent} sent · {failed} failed · {index}/{len(ids)}")
+            if delay:
+                await asyncio.sleep(delay)
+    return ActionResult(
+        True,
+        f"📨 <b>Broadcast finished</b>\nSent: <code>{sent}</code>\nFailed: <code>{failed}</code>",
+        {"sent": sent, "failed": failed},
+    )
+
+
+async def scrape_and_invite(
+    strses: str,
+    source: str,
+    destination: str,
+    limit: int | None = None,
+    notify: Notifier = None,
+) -> ActionResult:
+    """Copy members of one chat into another in small batches."""
+    src_target = parse_target(source)
+    dst_target = parse_target(destination)
+    cap = limit or env.CONFIG.invite_limit
+    added = failed = 0
+    async with user_client(strses) as client:
+        src = await _peer(client, src_target)
+        dst = await _peer(client, dst_target)
+        members: list[int] = []
+        async for user in client.iter_participants(src, aggressive=True):
+            if getattr(user, "bot", False) or getattr(user, "deleted", False):
                 continue
-        return sent
+            members.append(user.id)
+        members = members[:cap]
+        if notify:
+            await notify(f"🧲 Scraped <code>{len(members)}</code> members, inviting…")
+        for batch in paginate(members, INVITE_BATCH):
+            try:
+                await client(InviteToChannelRequest(dst, list(batch)))
+                added += len(batch)
+            except Exception as exc:
+                wait = flood_wait_seconds(exc)
+                if wait is not None:
+                    await asyncio.sleep(min(wait, 180) + 1)
+                for user_id in batch:
+                    try:
+                        await client(InviteToChannelRequest(dst, [user_id]))
+                        added += 1
+                    except Exception:
+                        failed += 1
+                    await asyncio.sleep(env.CONFIG.action_delay)
+            if notify:
+                await notify(f"🧲 Inviting… {added} added · {failed} failed")
+            await asyncio.sleep(env.CONFIG.action_delay)
+    return ActionResult(
+        True,
+        f"🧲 <b>Invite complete</b>\nAdded: <code>{added}</code>\nFailed: <code>{failed}</code>",
+        {"added": added, "failed": failed},
+    )
 
-        # Hack 'M'
 
-
-async def logout(strses):
-    async with tg(StringSession(ensure_telethon_string(strses)), env.API_ID, env.API_HASH) as bot:
-        ok = await bot.log_out()
-        return ok
-
-        # Hack 'N'
-
-
-async def get_members(strses, grp_id):
-    async with tg(StringSession(ensure_telethon_string(strses)), env.API_ID, env.API_HASH) as bot:
-        members = []
-        for users in await bot.get_participants(grp_id):
-            if not users.bot:
-                members.append(users.id)
-        return members
-
-
-async def invite_all(strses, from_grp, to_grp, x):
-    async with tg(StringSession(ensure_telethon_string(strses)), env.API_ID, env.API_HASH) as bot:
-        try:
-            msg = await x.send_message('**processing......**')
-            add = 0
-            user_ids = await get_members(strses, from_grp)
-            await msg.edit(
-                f'**Members Found: __{len(user_ids)}__\nExpected Time: __{len(user_ids) * 1.5}__**'
+async def set_admin(strses: str, chat: str, user: str, *, promote: bool) -> ActionResult:
+    chat_target = parse_target(chat)
+    user_target = parse_target(user)
+    async with user_client(strses) as client:
+        peer = await _peer(client, chat_target)
+        member = await _peer(client, user_target)
+        if promote:
+            rights = ChatAdminRights(
+                change_info=True,
+                delete_messages=True,
+                ban_users=True,
+                invite_users=True,
+                pin_messages=True,
+                manage_call=True,
             )
-            peer = await bot.get_input_entity(to_grp)
-            for user in user_ids:
-                if add > 150:
+            await client(EditAdminRequest(peer, member, rights, "Apex"))
+            return ActionResult(True, "⬆️ User promoted to admin.")
+        await client(EditAdminRequest(peer, member, ChatAdminRights(), ""))
+        return ActionResult(True, "⬇️ Admin rights removed.")
+
+
+# ---------------------------------------------------------------------------
+# Account level actions
+# ---------------------------------------------------------------------------
+async def recent_otp_codes(strses: str, limit: int = 25) -> list[tuple[str, Any, str]]:
+    """Return ``(code, date, message)`` for recent Telegram login codes."""
+    found: list[tuple[str, Any, str]] = []
+    async with user_client(strses) as client:
+        peer = None
+        with suppress(Exception):
+            peer = await client.get_entity("Telegram")
+        if peer is None:
+            async for dialog in client.iter_dialogs(limit=200):
+                if dialog.id == TELEGRAM_SERVICE_ID:
+                    peer = dialog.entity
                     break
-                try:
-                    await bot(ICR(channel=peer, users=[user]))
-                    add += 1
-                    await sleep(1.5)
-                except errors.rpcerrorlist.FloodWaitError as fverr:
-                    sec = fverr.seconds
-                    if sec > 180:
-                        break
-                    await sleep(sec + 5)
-                except Exception:
-                    pass
-            await msg.edit(
-                f'**Total Members Added: __{add}__**\nFailed: {len(user_ids) - add}'
+        if peer is None:
+            raise RuntimeError(
+                "the Telegram service chat was not found; open it once in the app and retry"
             )
-        except Exception as e:
-            await msg.edit(exception_handler(e, "INVITE ALL"))
+        async for message in client.iter_messages(peer, limit=limit):
+            body = getattr(message, "message", "") or ""
+            code = extract_otp(body)
+            if code:
+                found.append((code, getattr(message, "date", None), body))
+    return found
 
-            # Hack 'O' and 'P'
+
+async def two_factor_status(strses: str) -> tuple[bool, str]:
+    """Return ``(enabled, hint)`` for the account's cloud password."""
+    async with user_client(strses) as client:
+        password = await client(GetPasswordRequest())
+        return bool(getattr(password, "has_password", False)), getattr(password, "hint", None) or ""
 
 
-async def edit_admin(strses, x, promote=False, demote=False, chat_id=None, user_id=None):
-    async with tg(StringSession(ensure_telethon_string(strses)), env.API_ID, env.API_HASH) as bot:
+async def terminate_other_sessions(strses: str) -> ActionResult:
+    async with user_client(strses) as client:
+        await client(ResetAuthorizationsRequest())
+    return ActionResult(True, "🛑 All other sessions were terminated.")
+
+
+async def logout_session(strses: str) -> ActionResult:
+    async with user_client(strses) as client:
+        ok = await client.log_out()
+    return ActionResult(bool(ok), "🔓 Session logged out." if ok else "Could not log out the session.")
+
+
+async def delete_account(strses: str, reason: str = "Apex String Control user request") -> ActionResult:
+    async with user_client(strses) as client:
         try:
-            chat = await bot.get_entity(chat_id)
-            if promote:
-                await bot(EditAdminRequest(chat_id, user_id, chat.admin_rights, 'Admin'))
-                return 'User promoted Successfully\n\nThanks for using this bot.'
+            await client(DeleteAccountRequest(reason))
+        except Exception as exc:
+            if type(exc).__name__ == "SessionPasswordNeededError":
+                return ActionResult(
+                    False,
+                    "⚠️ This account has two-step verification enabled, so it cannot be "
+                    "deleted from here. Disable 2FA first (or delete it in the app).",
+                )
+            raise
+    return ActionResult(True, "💀 The account was deleted.")
 
-            else:
-                await bot.edit_admin(chat, user_id, is_admin=False)
-                return 'User demoted Successfully\n\nThanks for using this bot.'
-        except Exception as e:
-            name = 'DEMOTE' if demote else 'PROMOTE'
-            return exception_handler(e, name)
+
+def describe_session(raw: str) -> str:
+    return inspect_session(raw).describe()
+
+
+def convert_session(raw: str) -> tuple[str, str]:
+    """Convert between formats. Returns ``(target_format, converted)``."""
+    info = inspect_session(raw)
+    if info.fmt == "telethon":
+        return "pyrogram", to_pyrogram(raw, env.API_ID or 1)
+    return "telethon", to_telethon(raw)
+
+
+__all__ = [
+    "Account",
+    "ActionResult",
+    "SessionHealth",
+    "SessionUnauthorized",
+    "account_from_user",
+    "ask_session",
+    "ban_all",
+    "broadcast_many",
+    "convert_session",
+    "delete_account",
+    "delete_chat",
+    "describe_session",
+    "dialog_ids",
+    "fetch_account",
+    "forget_session",
+    "join_chat",
+    "leave_all",
+    "leave_chat",
+    "list_owned_channels",
+    "logout_session",
+    "prepare_session",
+    "recent_otp_codes",
+    "scrape_and_invite",
+    "set_admin",
+    "terminate_other_sessions",
+    "two_factor_status",
+    "user_client",
+]

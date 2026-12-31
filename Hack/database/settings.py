@@ -1,9 +1,21 @@
-import logging
+"""Bot settings stored in MongoDB with a short lived read cache.
 
-_LOG = logging.getLogger(__name__)
-_cache = {}
+The cache keeps the hot paths (maintenance flag, start text) off the database
+while still letting an owner see changes within a few seconds.
+"""
 
-DEFAULTS = {
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from logger import LOGGER
+
+LOG = LOGGER(__name__)
+
+CACHE_TTL = 30.0
+
+DEFAULTS: dict[str, Any] = {
     "START_PIC": "",
     "START_TEXT": "",
     "SUPPORT": "",
@@ -12,52 +24,83 @@ DEFAULTS = {
     "MAINTENANCE": "off",
 }
 
-def _col():
+_cache: dict[str, tuple[Any, float]] = {}
+
+
+def invalidate(key: str | None = None) -> None:
+    if key is None:
+        _cache.clear()
+    else:
+        _cache.pop(key, None)
+
+
+def _collection():
+    from Hack.database import DB
+
+    return None if DB is None else DB.settings
+
+
+async def get(key: str, default: Any = None) -> Any:
+    cached = _cache.get(key)
+    now = time.monotonic()
+    if cached and now - cached[1] < CACHE_TTL:
+        return cached[0]
+
+    fallback = DEFAULTS.get(key, default)
+    collection = _collection()
+    if collection is None:
+        _cache[key] = (fallback, now)
+        return fallback
     try:
-        from Hack.database import DB
-        if DB is None:
-            return None
-        if getattr(DB, "settings", None) is not None:
-            return DB.settings
-        for attr in ("db", "database"):
-            obj = getattr(DB, attr, None)
-            if obj is not None:
-                return obj["settings"]
-    except Exception:
-        pass
-    return None
+        doc = await collection.find_one({"_id": key})
+    except Exception as exc:
+        LOG.warning("settings read failed for %s: %s", key, exc)
+        return fallback
+    value = fallback if doc is None else doc.get("value", fallback)
+    _cache[key] = (value, now)
+    return value
 
-async def get(key, default=None):
-    if key in _cache:
-        return _cache[key]
-    col = _col()
-    if col is None:
-        val = DEFAULTS.get(key, default)
-        _cache[key] = val
-        return val
-    doc = await col.find_one({"_id": key})
-    val = doc["value"] if doc else DEFAULTS.get(key, default)
-    _cache[key] = val
-    return val
 
-async def set(key, value):
-    col = _col()
-    if col is not None:
-        await col.update_one({"_id": key}, {"$set": {"value": value}}, upsert=True)
-    _cache[key] = value
-    return True
+async def get_bool(key: str, default: bool = False) -> bool:
+    value = await get(key)
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "on", "true", "yes", "enabled"}
 
-async def all():
-    out = dict(DEFAULTS)
-    out.update(_cache)
-    col = _col()
-    if col is not None:
-        async for d in col.find():
-            out[d["_id"]] = d["value"]
-    return out
 
-async def reset(key):
-    col = _col()
-    if col is not None:
-        await col.delete_one({"_id": key})
-    _cache.pop(key, None)
+async def set(key: str, value: Any) -> None:
+    _cache[key] = (value, time.monotonic())
+    collection = _collection()
+    if collection is None:
+        LOG.debug("no database, %s kept in memory only", key)
+        return
+    try:
+        await collection.update_one({"_id": key}, {"$set": {"value": value}}, upsert=True)
+    except Exception as exc:
+        LOG.error("settings write failed for %s: %s", key, exc)
+        raise
+
+
+async def reset(key: str) -> None:
+    invalidate(key)
+    collection = _collection()
+    if collection is None:
+        return
+    try:
+        await collection.delete_one({"_id": key})
+    except Exception as exc:
+        LOG.error("settings reset failed for %s: %s", key, exc)
+
+
+async def all() -> dict[str, Any]:
+    """Return every setting, defaults included, with cached values applied."""
+    values = dict(DEFAULTS)
+    values.update({key: value for key, (value, _) in _cache.items()})
+    collection = _collection()
+    if collection is not None:
+        try:
+            async for doc in collection.find({}):
+                values[doc["_id"]] = doc.get("value")
+        except Exception as exc:
+            LOG.warning("settings dump failed: %s", exc)
+    return values

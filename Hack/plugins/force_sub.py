@@ -1,120 +1,163 @@
-import logging
-import env
-from telethon import events
+"""Force-subscribe gate.
+
+Channels accept a username (``@name``), a public link or an invite link. Only
+public channels can be verified with a bot; invite-only channels are shown as a
+join button and treated as satisfied because Telegram gives bots no way to
+check membership there.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from collections.abc import Iterable
+from contextlib import suppress
+
+from telethon import errors
 from telethon.tl.custom import Button
-from telethon.errors import UserNotParticipantError
+
+import env
 from Hack import bot
 from Hack.database import settings
-from Hack.helpers import btn, P, S, D, DIV, safe_answer
+from Hack.helpers import DIV, S, btn, on_callback, safe_answer
+from logger import LOGGER
 
-_LOG = logging.getLogger(__name__)
-_MEM = set()
+LOG = LOGGER(__name__)
 
-def _normalize(ch):
-    """Return (kind, ident, url) where kind = 'public' / 'private' / None."""
-    ch = (ch or "").strip()
-    if not ch:
+MEMBERSHIP_TTL = 600.0
+_USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
+_INVITE_RE = re.compile(r"(?:https?://)?t\.me/(?:joinchat/|\+)([A-Za-z0-9_-]+)")
+_PUBLIC_RE = re.compile(r"(?:https?://)?t\.me/([A-Za-z0-9_]{3,64})")
+
+_membership: dict[tuple[int, str], float] = {}
+
+
+def _normalize(channel: object) -> tuple[str, str, str] | None:
+    """Return ``(kind, ident, url)`` for a configured channel, or ``None``."""
+    if not isinstance(channel, str):
         return None
-    # Full URL
-    if ch.startswith("http://") or ch.startswith("https://"):
-        low = ch.lower()
-        if "t.me/+" in low or "/joinchat/" in low:
-            return ("private", ch, ch)
-        parts = low.rstrip("/").split("/")
-        if "t.me" in parts:
-            idx = parts.index("t.me")
-            if idx + 1 < len(parts):
-                name = parts[idx + 1]
-                return ("public", name, f"https://t.me/{name}")
-        return ("private", ch, ch)
-    # Plain username
-    name = ch.lstrip("@")
-    return ("public", name, f"https://t.me/{name}")
+    value = channel.strip()
+    if not value:
+        return None
+    lowered = value.lower()
 
-async def _channels():
-    out, seen = [], set()
-    for key in ("MUST_JOIN", "MUST_JOIN_2"):
-        raw = await settings.get(key, "") or getattr(env, key, "")
-        n = _normalize(raw)
-        if n and n[1] not in seen:
-            out.append(n)
-            seen.add(n[1])
-    return out
+    if match := _INVITE_RE.match(value):
+        return ("invite", match.group(1), f"https://t.me/+{match.group(1)}")
+    if match := _PUBLIC_RE.match(value):
+        name = match.group(1)
+        return ("username", name, f"https://t.me/{name}")
+    if lowered.startswith(("http://", "https://", "t.me/")):
+        return None
 
-async def _is_member(user_id, kind, ident):
-    if kind == "private":
-        return True  # can't verify invite-only — trust user
-    key = (user_id, ident)
-    if key in _MEM:
+    name = value.lstrip("@")
+    if not _USERNAME_RE.match(name):
+        return None
+    return ("username", name, f"https://t.me/{name}")
+
+
+async def channels() -> list[tuple[str, str, str]]:
+    """Configured force-subscribe channels, de-duplicated and normalised."""
+    found: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for key, env_value in (("MUST_JOIN", env.MUST_JOIN), ("MUST_JOIN_2", env.MUST_JOIN_2)):
+        raw = await settings.get(key, "") or env_value
+        normalized = _normalize(raw)
+        if normalized is None or normalized[1] in seen:
+            continue
+        seen.add(normalized[1])
+        found.append(normalized)
+    return found
+
+
+async def _is_member(user_id: int, kind: str, ident: str) -> bool:
+    if kind != "username":
+        return True  # invite-only channels cannot be verified by a bot
+    key = (int(user_id), ident)
+    now = time.monotonic()
+    stamp = _membership.get(key)
+    if stamp is not None and now - stamp < MEMBERSHIP_TTL:
         return True
     try:
         await bot.get_permissions(ident, user_id)
-        _MEM.add(key)
-        return True
-    except UserNotParticipantError:
+    except errors.UserNotParticipantError:
+        _membership.pop(key, None)
         return False
-    except Exception as e:
-        _LOG.warning("membership %s: %s", ident, e)
+    except Exception as exc:
+        LOG.debug("membership check failed for %s: %s", ident, exc)
         return True
+    _membership[key] = now
+    if len(_membership) > 10000:
+        cutoff = now - MEMBERSHIP_TTL
+        for stale in [key for key, ts in _membership.items() if ts < cutoff]:
+            _membership.pop(stale, None)
+    return True
 
-async def check(user_id):
-    for kind, ident, url in await _channels():
+
+async def check(user_id: int | None) -> tuple[bool, str | None]:
+    """Return ``(allowed, missing_channel)`` for a user."""
+    if user_id is None:
+        return True, None
+    for kind, ident, _url in await channels():
         if not await _is_member(user_id, kind, ident):
             return False, ident
     return True, None
 
-def join_buttons(channels):
-    rows = []
-    for kind, ident, url in channels:
-        label = "Invite" if kind == "private" else ident
-        rows.append([Button.url(f"📢 Join {label}", url)])
-    rows.append([btn("✅ I joined — Verify", "FS_VERIFY", S)])
+
+def join_buttons(configured: Iterable[tuple[str, str, str]]) -> list[list[Button]]:
+    rows: list[list[Button]] = []
+    for kind, _ident, url in configured:
+        label = "📢 Join channel" if kind == "username" else "📢 Join private channel"
+        rows.append([Button.url(label, url)])
+    rows.append([btn("✅ I joined - verify", "FS_VERIFY", S)])
     return rows
 
-async def require(event):
-    ok, missing = await check(event.sender_id)
-    if ok:
+
+def _join_text(configured: Iterable[tuple[str, str, str]]) -> str:
+    lines = [
+        "<b>🔒 Join required</b>",
+        "",
+        "Please join the channel below, then tap <b>Verify</b>.",
+        "",
+        DIV,
+    ]
+    for kind, ident, url in configured:
+        label = f"@{ident}" if kind == "username" else "invite link"
+        lines.append(f"• <a href='{url}'>{label}</a>")
+    lines += [DIV, "", "<i>Already joined? Tap Verify again.</i>"]
+    return "\n".join(lines)
+
+
+async def require(event) -> bool:
+    """Message-level gate: explain and return ``False`` when not joined."""
+    allowed, missing = await check(getattr(event, "sender_id", None))
+    if allowed:
         return True
-    channels = await _channels()
-    text = (
-        "<b>🔒 Join required</b>\n\n"
-        "Please join the channel(s) below, then tap <b>Verify</b>.\n\n"
-        f"{DIV}\n"
-    )
-    for kind, ident, url in channels:
-        text += f"• <a href='{url}'>{ident if kind=='public' else 'Invite Link'}</a>\n"
-    text += f"{DIV}\n\n<i>After joining, tap Verify.</i>"
-    await event.reply(text, buttons=join_buttons(channels), parse_mode="html", link_preview=False)
+    configured = await channels()
+    with suppress(Exception):
+        await event.reply(
+            _join_text(configured),
+            buttons=join_buttons(configured),
+            parse_mode="html",
+            link_preview=False,
+        )
+    LOG.info("force-sub block for %s (missing %s)", getattr(event, "sender_id", None), missing)
     return False
 
-@bot.on(events.CallbackQuery(data=b"FS_VERIFY"))
-async def fs_verify(event):
-    ok, missing = await check(event.sender_id)
-    if not ok:
-        return await safe_answer(event, f"❌ You haven't joined @{missing} yet.", alert=True)
+
+@on_callback(b"FS_VERIFY", force_sub=False)
+async def verify(event) -> None:
+    allowed, missing = await check(event.sender_id)
+    if not allowed:
+        return await safe_answer(event, f"❌ You have not joined @{missing} yet.", alert=True)
     await safe_answer(event, "✅ Verified")
-    try:
+    with suppress(Exception):
         await event.delete()
-    except Exception:
-        pass
     from Hack.plugins.start import show_start
-    sender = await event.get_sender()
+
+    sender = None
+    with suppress(Exception):
+        sender = await event.get_sender()
     await show_start(event.sender_id, sender)
 
-@bot.on(events.CallbackQuery())
-async def fs_guard(event):
-    try:
-        if event.data == b"FS_VERIFY":
-            return
-        if event.data.startswith(b"OP_") or event.data.startswith(b"OWNER_"):
-            return
-        if event.sender_id in set(env.SUDOERS):
-            return
-        ok, _ = await check(event.sender_id)
-        if not ok:
-            await safe_answer(event, "🔒 Join the channel first.", alert=True)
-            raise events.StopPropagation
-    except events.StopPropagation:
-        raise
-    except Exception as e:
-        _LOG.warning("fs_guard: %s", e)
+
+__all__ = ["channels", "check", "join_buttons", "require", "verify"]

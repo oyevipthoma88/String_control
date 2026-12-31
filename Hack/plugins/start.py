@@ -1,66 +1,172 @@
-import env
+"""Entry point: /start, /help, /session, /convert and the start screen."""
+
+from __future__ import annotations
+
 import logging
-from Hack import bot
-from Hack.helpers import start_buttons, log_deep, DIV, START_TEXT as DEFAULT_TEXT, valid_url
-from Hack.database import DB, settings
-from Hack.plugins import force_sub
+from contextlib import suppress
+
 from telethon import events
 
-_LOG = logging.getLogger(__name__)
+import env
+from Hack import bot
+from Hack.database import DB, settings
+from Hack.helpers import (
+    DIV,
+    START_TEXT,
+    feature_summary,
+    log_event,
+    safe,
+    send_media_safe,
+    start_buttons,
+)
+from Hack.plugins import force_sub
 
-async def show_start(uid, sender):
-    text = await settings.get("START_TEXT", "")
-    if not text or len(text) < 20:
-        text = DEFAULT_TEXT
-    pic = await settings.get("START_PIC", "") or getattr(env, "START_PIC", "")
-    if not valid_url(pic):
-        pic = ""
-    is_owner = uid in set(env.SUDOERS)
-    kb = start_buttons(is_owner)
-    from Hack.helpers import send_media_safe
-    await send_media_safe(uid, pic, text, kb)
+LOG = logging.getLogger(__name__)
 
-@bot.on(events.NewMessage(pattern="/start"))
-async def start(event):
+
+def _pattern(command: str) -> str:
+    return rf"^/{command}(?:@\w+)?(?:\s|$)"
+
+
+async def show_start(uid: int, sender=None) -> None:
+    """Render the start screen, honouring owner configured text and picture."""
+    text = await settings.get("START_TEXT", "") or START_TEXT
+    if len(text) < 20:
+        text = START_TEXT
+    picture = await settings.get("START_PIC", "") or env.START_PIC
     try:
-        uid = event.sender_id
-        sender = await event.get_sender()
-        if DB:
-            try:
-                await DB.add_user(uid)
-            except Exception:
-                pass
-        if await settings.get("MAINTENANCE", "off") == "on" and uid not in set(env.SUDOERS):
-            return await event.reply("🛠 <b>Maintenance mode</b>\n\nPlease try again later.", parse_mode="html")
-        if not await force_sub.require(event):
-            return
-        await show_start(uid, sender)
-        try:
-            await log_deep("🚀 Bot Started", sender)
-        except Exception:
-            pass
-    except Exception as e:
-        _LOG.exception("start failed")
-        await event.reply(f"⚠️ {e}")
+        await send_media_safe(uid, picture, text, start_buttons(env.CONFIG.is_owner(uid)))
+    except Exception as exc:
+        # Owner configured text may contain invalid HTML - fall back to plain text.
+        LOG.warning("start screen fallback for %s: %s", uid, exc)
+        await bot.send_message(uid, text, buttons=start_buttons(env.CONFIG.is_owner(uid)))
+    if sender is not None:
+        await log_event("🚀 Bot started", sender)
 
-@bot.on(events.NewMessage(pattern="/hack"))
-async def hack(event):
-    if not event.is_private:
-        return await event.reply("Private only.")
+
+@bot.on(events.NewMessage(pattern=_pattern("start")))
+@safe
+async def start(event) -> None:
+    uid = event.sender_id
+    if DB is not None:
+        with suppress(Exception):
+            await DB.add_user(uid)
+    if await settings.get_bool("MAINTENANCE") and not env.CONFIG.is_owner(uid):
+        return await event.reply(
+            "🛠 <b>Maintenance mode</b>\n\nPlease try again later.", parse_mode="html"
+        )
     if not await force_sub.require(event):
         return
-    from Hack.helpers import MENU1, KEYBOARD1
-    await event.reply(MENU1, buttons=KEYBOARD1, parse_mode="html")
+    sender = None
+    with suppress(Exception):
+        sender = await event.get_sender()
+    await show_start(uid, sender)
 
-@bot.on(events.NewMessage(pattern="/session"))
-async def session_cmd(event):
+
+@bot.on(events.NewMessage(pattern=_pattern("help")))
+@safe
+async def help_cmd(event) -> None:
+    if not await force_sub.require(event):
+        return
+    text = (
+        "<b>📖 Apex help</b>\n\n"
+        f"{DIV}\n"
+        f"{feature_summary()}\n"
+        f"{DIV}\n\n"
+        "<b>Commands</b>\n"
+        "• /start — start screen\n"
+        "• /hack — open the session vault\n"
+        "• /session — show or clear the cached session\n"
+        "• /convert — convert Pyrogram ⇄ Telethon\n"
+        "• /panel — owner panel (owners only)\n\n"
+        "<i>Sessions stay in memory and expire automatically.</i>"
+    )
+    await event.reply(text, parse_mode="html", link_preview=False)
+
+
+@bot.on(events.NewMessage(pattern=_pattern("hack")))
+@safe
+async def open_vault(event) -> None:
+    if not event.is_private:
+        return await event.reply("Please use this bot in a private chat.")
+    if not await force_sub.require(event):
+        return
+    from Hack.helpers import KEYBOARD1, MENU1
+
+    await event.reply(MENU1, buttons=KEYBOARD1, parse_mode="html", link_preview=False)
+
+
+@bot.on(events.NewMessage(pattern=_pattern("session")))
+@safe
+async def session_cmd(event) -> None:
     from Hack.core import sessions
-    uid = event.sender_id
-    txt = event.text.strip().lower()
-    if txt == "/session clear":
-        sessions.clear(uid)
-        return await event.reply("✅ Session cache cleared. Send a fresh string next time.")
-    s = sessions.get(uid)
-    if s:
-        return await event.reply(f"✅ Cached session active (…{s[-10:]}). Bot will not ask again for 1h.")
-    await event.reply("ℹ️ No cached session. Use /hack → A–P, bot will ask once and cache.")
+    from Hack.core.session_utils import mask
+    from Hack.helpers import P, btn
+
+    text = (event.raw_text or "").strip().lower()
+    if text.endswith("clear"):
+        sessions.clear(event.sender_id)
+        return await event.reply("✅ Cached session cleared. Send a new string next time.")
+    cached = sessions.get(event.sender_id)
+    if cached:
+        ttl_minutes = max(1, env.SESSION_TTL // 60)
+        return await event.reply(
+            f"✅ Cached session active <code>{mask(cached)}</code>\n"
+            f"Expires after {ttl_minutes} min of inactivity.",
+            parse_mode="html",
+            buttons=[[btn("🧹 Clear", "SESSION_CLEAR", P)]],
+        )
+    await event.reply("ℹ️ No cached session. Use /hack to start a tool.")
+
+
+@bot.on(events.NewMessage(pattern=_pattern("convert")))
+@safe
+async def convert_cmd(event) -> None:
+    if not await force_sub.require(event):
+        return
+    from Hack.core.session_utils import SessionFormatError
+    from Hack.functions import ask_session, convert_session, describe_session
+
+    async with bot.conversation(event.chat_id) as conv:
+        raw = await ask_session(conv)
+        if not raw:
+            return
+        try:
+            target, converted = convert_session(raw)
+            details = describe_session(raw)
+        except SessionFormatError as exc:
+            return await conv.send_message(
+                f"❌ <b>Conversion failed</b>\n<code>{exc}</code>", parse_mode="html"
+            )
+        await conv.send_message(
+            f"🔄 <b>Converted to {target}</b>\n"
+            f"<pre>{converted}</pre>\n\n"
+            f"<i>{details}</i>\n\n"
+            "⚠️ Delete this message after copying it.",
+            parse_mode="html",
+            link_preview=False,
+        )
+        sender = None
+        with suppress(Exception):
+            sender = await event.get_sender()
+        await log_event("🔄 Session converted", sender)
+
+
+@bot.on(events.CallbackQuery(data=b"SESSION_CLEAR"))
+async def session_clear(event) -> None:
+    from Hack.core import sessions
+
+    sessions.clear(event.sender_id)
+    with suppress(Exception):
+        await event.answer("Cleared")
+    with suppress(Exception):
+        await event.edit("🧹 Cached session cleared.", buttons=None)
+
+
+@bot.on(events.NewMessage(pattern=_pattern("ping")))
+@safe
+async def ping(event) -> None:
+    await event.reply("🏓 pong")
+
+
+__all__ = ["show_start", "start"]

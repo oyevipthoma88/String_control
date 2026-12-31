@@ -1,7 +1,8 @@
+# Runtime dependencies (pinned for reproducible deploys)
 telethon==1.45.0
-cryptg
-motor
-python-dotenv
-requests
+motor==3.7.1
+python-dotenv==1.2.5
+httpx==0.28.1
 
-pyrogram
+# Optional native crypto speed-up for Telethon (Python >= 3.11 only)
+cryptg==0.6.1; python_version >= "3.11"
