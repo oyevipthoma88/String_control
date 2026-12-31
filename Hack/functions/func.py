@@ -551,28 +551,70 @@ async def set_admin(strses: str, chat: str, user: str, *, promote: bool) -> Acti
 # ---------------------------------------------------------------------------
 # Account level actions
 # ---------------------------------------------------------------------------
-async def recent_otp_codes(strses: str, limit: int = 25) -> list[tuple[str, Any, str]]:
-    """Return ``(code, date, message)`` for recent Telegram login codes."""
-    found: list[tuple[str, Any, str]] = []
-    async with user_client(strses) as client:
-        peer = None
+@dataclass(frozen=True)
+class OtpScan:
+    """Result of looking for login codes in the Telegram service chat."""
+
+    codes: list[tuple[str, Any, str]] = field(default_factory=list)
+    scanned: int = 0
+    peer_found: bool = True
+    note: str = ""
+
+    @property
+    def found(self) -> bool:
+        return bool(self.codes)
+
+
+async def _service_peer(client):
+    """Locate the official "Telegram" chat (id 777000) for this account."""
+    for candidate in ("Telegram", TELEGRAM_SERVICE_ID):
         with suppress(Exception):
-            peer = await client.get_entity("Telegram")
+            peer = await client.get_entity(candidate)
+            if peer is not None:
+                return peer
+    with suppress(Exception):
+        async for dialog in client.iter_dialogs(limit=500):
+            if dialog.id == TELEGRAM_SERVICE_ID:
+                return dialog.entity
+    return None
+
+
+async def recent_otp_codes(strses: str, limit: int = 50) -> OtpScan:
+    """Scan recent Telegram service messages and return the login codes found.
+
+    Telegram issues 5 and 6 digit codes; both are accepted, newest first. The
+    scan reports how many messages were checked so the UI can explain an empty
+    result instead of showing a bare "no OTP".
+    """
+    async with user_client(strses) as client:
+        peer = await _service_peer(client)
         if peer is None:
-            async for dialog in client.iter_dialogs(limit=200):
-                if dialog.id == TELEGRAM_SERVICE_ID:
-                    peer = dialog.entity
-                    break
-        if peer is None:
-            raise RuntimeError(
-                "the Telegram service chat was not found; open it once in the app and retry"
+            return OtpScan(
+                peer_found=False,
+                note=(
+                    "the Telegram service chat was not found - open the 'Telegram' chat "
+                    "in this account once, then try again"
+                ),
             )
+
+        scanned = 0
+        found: list[tuple[str, Any, str]] = []
+        seen: set[str] = set()
         async for message in client.iter_messages(peer, limit=limit):
-            body = getattr(message, "message", "") or ""
+            scanned += 1
+            body = getattr(message, "message", None) or getattr(message, "text", None) or ""
             code = extract_otp(body)
-            if code:
+            if code and code not in seen:
+                seen.add(code)
                 found.append((code, getattr(message, "date", None), body))
-    return found
+
+        found.sort(key=_otp_sort_key, reverse=True)
+        return OtpScan(codes=found, scanned=scanned)
+
+
+def _otp_sort_key(item: tuple[str, Any, str]) -> float:
+    date = item[1]
+    return date.timestamp() if hasattr(date, "timestamp") else 0.0
 
 
 async def two_factor_status(strses: str) -> tuple[bool, str]:
@@ -642,6 +684,7 @@ __all__ = [
     "leave_chat",
     "list_owned_channels",
     "logout_session",
+    "OtpScan",
     "prepare_session",
     "recent_otp_codes",
     "scrape_and_invite",

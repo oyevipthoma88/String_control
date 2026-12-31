@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import html
 import re
+import unicodedata
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -23,11 +24,50 @@ _PUBLIC_LINK_RE = re.compile(r"(?:https?://)?t\.me/([A-Za-z0-9_]{3,64})")
 _USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
 _NUMERIC_RE = re.compile(r"^-?\d+$")
 _URL_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
+# Telegram login codes are 5 or 6 digits. Codes can arrive with unicode digits,
+# zero-width characters or grouped as "123 456", so every candidate string is
+# normalised before matching.
+_DIGIT_TRANSLATION = str.maketrans(
+    {
+        # Arabic-Indic
+        "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4",
+        "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9",
+        # Extended Arabic-Indic (Persian)
+        "۰": "0", "۱": "1", "۲": "2", "۳": "3", "۴": "4",
+        "۵": "5", "۶": "6", "۷": "7", "۸": "8", "۹": "9",
+        # Devanagari
+        "०": "0", "१": "1", "२": "2", "३": "3", "४": "4",
+        "५": "5", "६": "6", "७": "7", "८": "8", "९": "9",
+        # Bengali
+        "০": "0", "১": "1", "২": "2", "৩": "3", "৪": "4",
+        "৫": "5", "৬": "6", "৭": "7", "৮": "8", "৯": "9",
+    }
+)
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_GROUPED_DIGITS_RE = re.compile(
+    r"(?<!\d)(\d{1,3}(?:[ \u00a0\u202f\u2011\-\u2010-\u2015]\d{1,3}){1,3})(?!\d)"
+)
+
 _OTP_CONTEXT_RE = re.compile(
-    r"(?:login\s*code|code|otp|verification\s*code|passcode)[^0-9]{0,15}(\d{4,6})",
+    r"(?:login\s*code|log[\s-]*in\s*code|verification\s*code|security\s*code|"
+    r"confirmation\s*code|one[\s-]*time\s*(?:code|password)|passcode|otp|code)"
+    r"[^0-9]{0,20}(?<!\d)(\d{4,6})(?!\d)",
     re.IGNORECASE,
 )
 _OTP_PLAIN_RE = re.compile(r"(?<!\d)(\d{5,6})(?!\d)")
+
+
+def normalize_digits(text: object) -> str:
+    """Fold unicode digits, zero-width characters and grouped digit runs."""
+    cleaned = unicodedata.normalize("NFKC", "" if text is None else str(text))
+    cleaned = cleaned.translate(_DIGIT_TRANSLATION)
+    cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
+
+    def _compact(match: re.Match[str]) -> str:
+        digits = re.sub(r"\D", "", match.group(1))
+        return digits if 5 <= len(digits) <= 6 else match.group(1)
+
+    return _GROUPED_DIGITS_RE.sub(_compact, cleaned)
 
 
 def esc(value: Any) -> str:
@@ -118,11 +158,17 @@ def parse_target(raw: object) -> Target:
 
 
 def extract_otp(text: object) -> str | None:
-    """Return the login/OTP code contained in a Telegram service message."""
+    """Return the 5-6 digit login code in a Telegram service message.
+
+    Handles what real clients send today: ``Login code: 123456``, codes on their
+    own line, grouped digits (``123 456``), non-ASCII digits and zero-width
+    separators. Longer digit runs are never truncated into a wrong code.
+    """
     if not isinstance(text, str) or not text:
         return None
+    cleaned = normalize_digits(text)
     for pattern in (_OTP_CONTEXT_RE, _OTP_PLAIN_RE):
-        match = pattern.search(text)
+        match = pattern.search(cleaned)
         if match:
             return match.group(1)
     return None

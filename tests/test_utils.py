@@ -83,18 +83,54 @@ def test_parse_target_rejects_garbage(raw):
 @pytest.mark.parametrize(
     "text,expected",
     [
+        # 5 digit codes (legacy) and 6 digit codes (current Telegram)
         ("Login code: 12345. Do not give this code to anyone.", "12345"),
         ("Your login code is 54321", "54321"),
-        ("Code: 987654", "987654"),
-        ("12345 is your Telegram code", "12345"),
+        ("Login code: 123456", "123456"),
+        ("Your login code: 654321\n\nIf you did not request this code, ignore it.", "654321"),
+        ("123456 is your Telegram code.", "123456"),
+        ("Telegram code: 987654.", "987654"),
+        ("Code: 98765", "98765"),
+        # localized messages without an English keyword still work
+        ("\u041a\u043e\u0434 \u0434\u043b\u044f \u0432\u0445\u043e\u0434\u0430: 123456", "123456"),
+        ("\u0932\u0949\u0917\u093f\u0928 \u0915\u094b\u0921: 123456", "123456"),
+        # grouped digits as some clients render them
+        ("Login code: 123 456. Do not give this code to anyone.", "123456"),
+        ("Login code: 12 34 56", "123456"),
+        ("Login code: 123\u00a0456", "123456"),
+        ("Login code: 123-456", "123456"),
+        # non-ASCII digits and zero-width separators
+        ("Login code: \u0661\u0662\u0663\u0664\u0665\u0666", "123456"),
+        ("Login code: \u06f1\u06f2\u06f3\u06f4\u06f5\u06f6", "123456"),
+        ("Login code: \u0967\u0968\u0969\u096a\u096b\u096c", "123456"),
+        ("Login code: 123\u200b456", "123456"),
+        # nothing to extract
         ("Hello there", None),
         ("1234", None),
         ("", None),
         (None, None),
+        ("Your login code: 1234567", None),
+        ("Call +1 555 123 4567 now", None),
     ],
 )
 def test_extract_otp(text, expected):
     assert utils.extract_otp(text) == expected
+
+
+def test_normalize_digits_folds_and_compacts():
+    assert utils.normalize_digits("\u0661\u0662\u0663") == "123"
+    assert utils.normalize_digits("123 456") == "123456"
+    assert utils.normalize_digits("1 555 123 4567") == "1 555 123 4567"
+    assert utils.normalize_digits(None) == ""
+
+
+def test_extract_otp_of_a_real_six_digit_message():
+    message = (
+        "Login code: 481920. Do not give this code to anyone, even if they say "
+        "they are from Telegram!\n\nIf you didn't request this code, you can "
+        "ignore this message. Someone might have typed your phone number incorrectly."
+    )
+    assert utils.extract_otp(message) == "481920"
 
 
 # ---------------------------------------------------------------------------

@@ -145,21 +145,34 @@ async def otp_finder(event) -> None:
         session = await ask_session(conv)
         if not session:
             return
-        status = await progress_reporter(conv, "🔍 Reading recent Telegram messages…")
+        status = await progress_reporter(conv, "🔍 Reading your Telegram service chat…")
         try:
-            codes = await recent_otp_codes(session)
+            scan = await recent_otp_codes(session)
         except Exception as exc:
             return await _fail(conv, exc)
-        if not codes:
+
+        if not scan.peer_found:
+            return await status(f"⚠️ <b>Telegram chat not found</b>\n\n{esc(scan.note)}")
+        if not scan.found:
             return await status(
-                "ℹ️ No login code found in the recent Telegram service messages.\n"
-                "Request a new code and try again."
+                "ℹ️ <b>No login code found</b>\n\n"
+                f"Scanned <code>{scan.scanned}</code> recent messages in your "
+                "<b>Telegram</b> chat.\n\n"
+                "• Login codes are <b>5 or 6 digits</b> - both are supported.\n"
+                "• Request a code, then tap <b>D</b> again within a few minutes.\n"
+                "• Codes delivered by SMS or inside another app never appear here."
             )
-        lines = ["<b>🔍 Recent login codes</b>", DIV]
-        for code, date, _raw in codes[:5]:
+
+        lines = [
+            f"<b>🔍 Login codes</b> <i>({scan.scanned} messages scanned)</i>",
+            DIV,
+        ]
+        for code, date, _raw in scan.codes[:5]:
             stamp = date.strftime("%Y-%m-%d %H:%M") if hasattr(date, "strftime") else "unknown time"
-            lines.append(f"• <code>{esc(code)}</code> — {esc(stamp)}")
+            lines.append(f"• <code>{esc(code)}</code> — {len(code)} digits · {esc(stamp)}")
+        lines += [DIV, "<i>Tap D again to re-scan.</i>"]
         await status("\n".join(lines))
+        await log_event("🔍 OTP scanned", await _sender(event))
 
 
 @on_callback("E", letter="E")

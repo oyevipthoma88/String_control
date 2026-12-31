@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/oyevipthoma88/String_control/actions/workflows/ci.yml/badge.svg)](https://github.com/oyevipthoma88/String_control/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/tests-161%20passing-brightgreen.svg)](tests)
+[![Tests](https://img.shields.io/badge/tests-188%20passing-brightgreen.svg)](tests)
 
 A Telegram bot that takes a **Telethon** (`1…`) or **Pyrogram** (base64url) string
 session and runs account tools against it: account inspection, session revocation,
@@ -20,7 +20,7 @@ and never echoed back in logs.
 | **A** | 📢 Channels — public channels the account owns |
 | **B** | 👤 Account — id, name, phone, datacenter, premium |
 | **C** | 🚫 Ban all — remove every non-admin member of a group |
-| **D** | 🔍 OTP finder — recent Telegram login codes |
+| **D** | 🔍 OTP finder — recent 5 and 6 digit Telegram login codes |
 | **E** | ➕ Join — group, channel or invite link |
 | **F** | ➖ Leave — leave a chat |
 | **G** | 🗑 Delete — delete a group/channel you own |
@@ -37,6 +37,8 @@ and never echoed back in logs.
 Plus:
 
 * `/start`, `/help`, `/hack`, `/session`, `/session clear`, `/cancel`, `/ping`
+* OTP finder accepts the current **6 digit** codes as well as legacy 5 digit ones,
+  including grouped (`123 456`), non-ASCII digits and zero-width separators
 * `/convert` — **Pyrogram ⇄ Telethon** conversion, no external service needed
 * `/panel` — owner panel: start text/picture, support link, force-sub channels,
   maintenance switch, live stats and a broadcast composer
