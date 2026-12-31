@@ -16,20 +16,28 @@ from session_fixtures import telethon_session
 NOW = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
 
 
-def message(text: str, minutes_ago: int = 0, entities=None):
+def message(text: str, minutes_ago: int = 0, entities=None, sender=func.TELEGRAM_SERVICE_ID):
     return SimpleNamespace(
-        message=text, date=NOW - timedelta(minutes=minutes_ago), entities=entities
+        message=text,
+        date=NOW - timedelta(minutes=minutes_ago),
+        entities=entities,
+        sender_id=sender,
     )
 
 
 class ServiceClient:
     """Fake client that mimics the official "Telegram" service chat."""
 
-    def __init__(self, messages=(), *, resolve=True, dialog_fallback=False):
+    def __init__(self, messages=(), *, resolve=True, dialog_fallback=False, channel_resolve=False,
+                 id_resolve=True):
         self.messages = list(messages)
         self.resolve = resolve
         self.dialog_fallback = dialog_fallback
+        # @Telegram is the official news channel, not the service account.
+        self.channel_resolve = channel_resolve
+        self.id_resolve = id_resolve
         self.limit = None
+        self.peer_requested = None
 
     async def get_me(self):
         return SimpleNamespace(
@@ -37,8 +45,11 @@ class ServiceClient:
         )
 
     async def get_entity(self, entity):
-        if self.resolve and entity == "Telegram":
+        if entity == func.TELEGRAM_SERVICE_ID and self.id_resolve:
             return SimpleNamespace(id=func.TELEGRAM_SERVICE_ID)
+        if entity in {"Telegram", "telegram"} and self.resolve:
+            channel_id = 1048909878 if self.channel_resolve else func.TELEGRAM_SERVICE_ID
+            return SimpleNamespace(id=channel_id)
         raise ValueError(f"cannot resolve {entity!r}")
 
     def iter_dialogs(self, limit=None):
@@ -54,8 +65,9 @@ class ServiceClient:
 
         return generator()
 
-    def iter_messages(self, _peer, limit=None):
+    def iter_messages(self, peer, limit=None):
         self.limit = limit
+        self.peer_requested = peer
         messages = self.messages
 
         async def generator():
@@ -169,13 +181,48 @@ async def test_peer_fallback_uses_dialogs(scan_env):
 
 
 async def test_missing_service_chat_is_explained_not_raised(scan_env):
-    client = ServiceClient([], resolve=False, dialog_fallback=False)
+    client = ServiceClient([], resolve=False, dialog_fallback=False, id_resolve=False)
     use_client(scan_env, client)
 
     scan = await func.recent_otp_codes(telethon_session())
     assert scan.peer_found is False
     assert "Telegram" in scan.note
     assert scan.codes == []
+
+
+async def test_service_account_is_not_confused_with_the_telegram_channel(scan_env):
+    client = ServiceClient(
+        [message("Login code: 513425", minutes_ago=1)],
+        resolve=True,
+        channel_resolve=True,
+        id_resolve=False,
+        dialog_fallback=True,
+    )
+    use_client(scan_env, client)
+
+    scan = await func.recent_otp_codes(telethon_session())
+
+    assert scan.peer_found is True
+    assert scan.peer_id == func.TELEGRAM_SERVICE_ID
+    assert client.peer_requested.id == func.TELEGRAM_SERVICE_ID
+    assert [code for code, _d, _r in scan.codes] == ["513425"]
+
+
+async def test_channel_username_alone_is_not_accepted(scan_env):
+    client = ServiceClient(
+        [message("Login code: 513425", minutes_ago=1)],
+        resolve=True,
+        channel_resolve=True,
+        id_resolve=False,
+        dialog_fallback=False,
+    )
+    use_client(scan_env, client)
+
+    scan = await func.recent_otp_codes(telethon_session())
+
+    assert scan.peer_found is False
+    assert "777000" in scan.note
+    assert client.peer_requested is None
 
 
 async def test_scan_reports_account_and_masked_previews(scan_env):
@@ -200,8 +247,8 @@ async def test_scan_reports_account_and_masked_previews(scan_env):
 async def test_messages_without_text_are_skipped(scan_env):
     client = ServiceClient(
         [
-            SimpleNamespace(message=None, text=None, date=NOW),
-            SimpleNamespace(message=None, text="Login code: 314159", date=NOW),
+            SimpleNamespace(message=None, text=None, date=NOW, sender_id=777000),
+            SimpleNamespace(message=None, text="Login code: 314159", date=NOW, sender_id=777000),
         ]
     )
     use_client(scan_env, client)
@@ -256,6 +303,68 @@ REAL_MESSAGE = (
     "If you didn't request this code by trying to log in on another device, "
     "simply ignore this message."
 )
+
+
+async def test_is_service_message_handles_from_id_peer():
+    class FromPeer:
+        user_id = 777000
+
+    assert func._is_service_message(SimpleNamespace(sender_id=777000)) is True
+    assert func._is_service_message(SimpleNamespace(sender_id=777000, from_id=None)) is True
+    assert func._is_service_message(SimpleNamespace(from_id=FromPeer())) is True
+    assert func._is_service_message(SimpleNamespace(sender_id=123)) is False
+    assert func._is_service_message(SimpleNamespace()) is False
+
+
+def fresh_message(text: str, minutes_ago: int = 2):
+    return SimpleNamespace(
+        message=text,
+        date=datetime.now(timezone.utc) - timedelta(minutes=minutes_ago),
+        entities=None,
+        sender_id=func.TELEGRAM_SERVICE_ID,
+    )
+
+
+async def test_pressing_d_shows_the_code_in_spaced_format(scan_env, monkeypatch):
+    from Hack.plugins import callback as callback_plugin
+
+    client = ServiceClient([fresh_message("Login code: 513425")])
+    use_client(scan_env, client)
+    monkeypatch.setattr(callback_plugin, "ask_session", lambda conv: _session())
+    conv = FakeConv()
+
+    @asynccontextmanager
+    async def conversation(_chat_id):
+        yield conv
+
+    monkeypatch.setattr(callback_plugin.bot, "conversation", conversation)
+
+    await callback_plugin.otp_finder(FakeEvent())
+
+    assert "<pre>5 1 3 4 2 5</pre>" in conv.status.text
+    assert "513425" in conv.status.text
+    assert "chat <code>777000</code>" in conv.status.text
+    assert "Purana code" not in conv.status.text
+
+
+async def test_pressing_d_warns_about_an_old_code(scan_env, monkeypatch):
+    from Hack.plugins import callback as callback_plugin
+
+    client = ServiceClient([message("Login code: 132025", minutes_ago=60 * 24 * 300)])
+    use_client(scan_env, client)
+    monkeypatch.setattr(callback_plugin, "ask_session", lambda conv: _session())
+    conv = FakeConv()
+
+    @asynccontextmanager
+    async def conversation(_chat_id):
+        yield conv
+
+    monkeypatch.setattr(callback_plugin.bot, "conversation", conversation)
+
+    await callback_plugin.otp_finder(FakeEvent())
+
+    assert "Purana code" in conv.status.text
+    assert "naya code request" in conv.status.text
 
 
 async def test_pressing_d_shows_the_code_from_the_real_message(scan_env, monkeypatch):

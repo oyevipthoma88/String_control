@@ -11,6 +11,7 @@ import unicodedata
 from collections.abc import Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, TypeVar
 
 T = TypeVar("T")
@@ -242,6 +243,46 @@ def entity_texts(text: object, entities: object) -> list[str]:
         with suppress(Exception):
             slices.append(chunk.decode("utf-16-le"))
     return slices
+
+
+def spaced_digits(value: object) -> str:
+    """Render a code as ``5 1 3 4 2 5`` so it is easy to read and type."""
+    return " ".join(char for char in str(value or "") if char.isdigit())
+
+
+def _aware(when: datetime, now: datetime | None) -> tuple[datetime, datetime]:
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    reference = now or datetime.now(timezone.utc)
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=timezone.utc)
+    return when, reference
+
+
+def minutes_since(when: object, now: datetime | None = None) -> float | None:
+    """Return how many minutes ago ``when`` was, or ``None`` when unknown."""
+    if not isinstance(when, datetime):
+        return None
+    moment, reference = _aware(when, now)
+    return max(0.0, (reference - moment).total_seconds() / 60)
+
+
+def relative_time(when: object, now: datetime | None = None) -> str:
+    """Return a short human age such as ``2 min ago``."""
+    if not isinstance(when, datetime):
+        return "unknown time"
+    age = minutes_since(when, now) or 0.0
+    if age < 1:
+        return "just now"
+    if age < 60:
+        return f"{int(age)} min ago"
+    hours = int(age // 60)
+    if hours < 24:
+        return f"{hours} h ago"
+    days = hours // 24
+    if days < 30:
+        return f"{days} d ago"
+    return _aware(when, now)[0].strftime("%Y-%m-%d")
 
 
 def mask_digits(text: object, limit: int = 160) -> str:

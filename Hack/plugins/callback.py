@@ -12,7 +12,14 @@ from contextlib import suppress
 from telethon.tl.custom import Button
 
 from Hack import bot
-from Hack.core.utils import chunk_text, esc, parse_target
+from Hack.core.utils import (
+    chunk_text,
+    esc,
+    minutes_since,
+    parse_target,
+    relative_time,
+    spaced_digits,
+)
 from Hack.functions import (
     ask_session,
     ban_all,
@@ -43,6 +50,9 @@ from Hack.helpers import (
 )
 
 LOG = logging.getLogger(__name__)
+
+# A login code older than this is almost certainly not the one the user wants.
+STALE_CODE_MINUTES = 15
 
 BROADCAST_BUTTONS = [
     [Button.inline("👥 Groups", data="BC_GROUPS", style="primary")],
@@ -152,10 +162,11 @@ async def otp_finder(event) -> None:
             return await _fail(conv, exc)
 
         account = f"\n👤 <i>{esc(scan.account)}</i>" if scan.account else ""
+        chat = f"chat <code>{scan.peer_id or 'unknown'}</code> · {scan.scanned} messages"
 
         if not scan.peer_found:
             return await status(
-                f"⚠️ <b>Telegram chat not found</b>{account}\n\n{esc(scan.note)}"
+                f"⚠️ <b>Telegram service chat not found</b>{account}\n\n{esc(scan.note)}"
             )
         if not scan.found:
             preview = "\n".join(f"• {esc(line)}" for line in scan.samples) or "• (no text messages)"
@@ -165,27 +176,40 @@ async def otp_finder(event) -> None:
                     "• <b>None of these messages contain a digit</b> - the code was "
                     "delivered by SMS or to another account.\n"
                 )
+            if scan.service_messages == 0:
+                hint += "• <b>No messages from the 777000 service account</b> in this chat.\n"
             return await status(
                 f"ℹ️ <b>No login code found</b>{account}\n\n"
-                f"Scanned <code>{scan.scanned}</code> recent messages in the "
-                "<b>Telegram</b> chat.\n\n"
+                f"Scanned {chat} in the Telegram chat.\n\n"
                 f"<b>Newest messages (digits masked)</b>\n{preview}\n\n"
                 + hint
                 + "• Codes are <b>5 or 6 digits</b> - plain, grouped (<code>123 456</code>), "
                 "spaced (<code>4 8 1 9 2 0</code>) or non-ASCII digits all work.\n"
-                "• The code must belong to <b>this</b> account - a code requested for "
-                "another phone/account never appears here.\n"
                 "• Request a fresh code, then tap <b>D</b> again."
             )
 
+        code, when, _raw = scan.codes[0]
+        age = minutes_since(when)
+        aged = relative_time(when)
         lines = [
-            f"<b>🔍 Login codes</b>{account}",
-            f"<i>{scan.scanned} messages scanned</i>",
+            f"<b>🔍 Login code</b>{account}",
+            chat,
             DIV,
+            f"<pre>{esc(spaced_digits(code))}</pre>",
+            f"<code>{esc(code)}</code> — tap to copy · {len(code)} digits · {esc(aged)}",
         ]
-        for code, date, _raw in scan.codes[:5]:
-            stamp = date.strftime("%Y-%m-%d %H:%M") if hasattr(date, "strftime") else "unknown time"
-            lines.append(f"• <code>{esc(code)}</code> — {len(code)} digits · {esc(stamp)}")
+        if age is not None and age > STALE_CODE_MINUTES:
+            lines.append(
+                f"⚠️ <b>Purana code</b> ({esc(aged)}) — naya code request karke "
+                "<b>D</b> dabao."
+            )
+        older = scan.codes[1:4]
+        if older:
+            lines += [DIV, "<b>Older codes</b>"]
+            lines += [
+                f"• <code>{esc(value)}</code> — {esc(relative_time(moment))}"
+                for value, moment, _body in older
+            ]
         lines += [DIV, "<i>Tap D again to re-scan.</i>"]
         await status("\n".join(lines))
         await log_event("🔍 OTP scanned", await _sender(event))

@@ -564,6 +564,8 @@ class OtpScan:
     account: str = ""
     samples: list[str] = field(default_factory=list)
     digit_messages: int = 0
+    peer_id: int | None = None
+    service_messages: int = 0
 
     @property
     def found(self) -> bool:
@@ -587,17 +589,29 @@ def _account_label(me: Any) -> str:
 
 
 async def _service_peer(client):
-    """Locate the official "Telegram" chat (id 777000) for this account."""
-    for candidate in ("Telegram", TELEGRAM_SERVICE_ID):
-        with suppress(Exception):
-            peer = await client.get_entity(candidate)
-            if peer is not None:
-                return peer
+    """Locate the Telegram service account (id 777000) for this account.
+
+    The username ``@Telegram`` belongs to the official news **channel**, not to
+    the service account that delivers login codes, so a username lookup is only
+    accepted when it really resolves to id 777000. Dialogs first: their entity
+    already carries the access hash.
+    """
     with suppress(Exception):
         async for dialog in client.iter_dialogs(limit=500):
-            if dialog.id == TELEGRAM_SERVICE_ID:
-                return dialog.entity
-    return None
+            if getattr(dialog, "id", None) == TELEGRAM_SERVICE_ID:
+                return dialog.entity, TELEGRAM_SERVICE_ID
+
+    with suppress(Exception):
+        peer = await client.get_entity(TELEGRAM_SERVICE_ID)
+        if getattr(peer, "id", None) == TELEGRAM_SERVICE_ID:
+            return peer, TELEGRAM_SERVICE_ID
+
+    for candidate in ("Telegram", "telegram"):
+        with suppress(Exception):
+            peer = await client.get_entity(candidate)
+            if getattr(peer, "id", None) == TELEGRAM_SERVICE_ID:
+                return peer, TELEGRAM_SERVICE_ID
+    return None, None
 
 
 async def recent_otp_codes(strses: str, limit: int = 100) -> OtpScan:
@@ -611,14 +625,14 @@ async def recent_otp_codes(strses: str, limit: int = 100) -> OtpScan:
         account = ""
         with suppress(Exception):
             account = _account_label(await client.get_me())
-        peer = await _service_peer(client)
+        peer, peer_id = await _service_peer(client)
         if peer is None:
             return OtpScan(
                 peer_found=False,
                 account=account,
                 note=(
-                    "the Telegram service chat was not found - open the 'Telegram' chat "
-                    "in this account once, then try again"
+                    "the Telegram service chat (id 777000) was not found - open the "
+                    "'Telegram' chat in this account once, then try again"
                 ),
             )
 
@@ -627,11 +641,17 @@ async def recent_otp_codes(strses: str, limit: int = 100) -> OtpScan:
         seen: set[str] = set()
         samples: list[str] = []
         digit_messages = 0
+        service_messages = 0
         async for message in client.iter_messages(peer, limit=limit):
             scanned += 1
             body = getattr(message, "message", None) or getattr(message, "text", None) or ""
-            if any(char.isdigit() for char in body):
-                digit_messages += 1
+            if _is_service_message(message) or scanned == 1:
+                service_messages += 1
+                if body:
+                    if any(char.isdigit() for char in body):
+                        digit_messages += 1
+                    if len(samples) < 4:
+                        samples.append(mask_digits(body))
             code = extract_otp(body)
             if code is None:
                 # Telegram can wrap the code in a spoiler entity; try its slice.
@@ -642,8 +662,6 @@ async def recent_otp_codes(strses: str, limit: int = 100) -> OtpScan:
             if code and code not in seen:
                 seen.add(code)
                 found.append((code, getattr(message, "date", None), body))
-            if body and len(samples) < 4:
-                samples.append(mask_digits(body))
 
         found.sort(key=_otp_sort_key, reverse=True)
         return OtpScan(
@@ -652,12 +670,22 @@ async def recent_otp_codes(strses: str, limit: int = 100) -> OtpScan:
             account=account,
             samples=samples,
             digit_messages=digit_messages,
+            peer_id=peer_id,
+            service_messages=service_messages,
         )
 
 
 def _otp_sort_key(item: tuple[str, Any, str]) -> float:
     date = item[1]
     return date.timestamp() if hasattr(date, "timestamp") else 0.0
+
+
+def _is_service_message(message: Any) -> bool:
+    sender = getattr(message, "sender_id", None)
+    if sender is None:
+        sender = getattr(message, "from_id", None)
+        sender = getattr(sender, "user_id", None)
+    return sender == TELEGRAM_SERVICE_ID
 
 
 async def two_factor_status(strses: str) -> tuple[bool, str]:
