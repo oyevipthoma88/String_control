@@ -16,8 +16,10 @@ from session_fixtures import telethon_session
 NOW = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
 
 
-def message(text: str, minutes_ago: int = 0):
-    return SimpleNamespace(message=text, date=NOW - timedelta(minutes=minutes_ago))
+def message(text: str, minutes_ago: int = 0, entities=None):
+    return SimpleNamespace(
+        message=text, date=NOW - timedelta(minutes=minutes_ago), entities=entities
+    )
 
 
 class ServiceClient:
@@ -96,6 +98,20 @@ async def test_finds_six_and_five_digit_codes_newest_first(scan_env):
     assert scan.scanned == 3
     assert [code for code, _date, _raw in scan.codes] == ["481920", "12345"]
     assert scan.codes[0][1] == NOW - timedelta(minutes=1)
+
+
+async def test_code_is_found_inside_a_spoiler_entity(scan_env):
+    class Spoiler:
+        offset = 12
+        length = 6
+
+    client = ServiceClient(
+        [message("Login code: 513425. Do not share", minutes_ago=1, entities=[Spoiler()])]
+    )
+    use_client(scan_env, client)
+
+    scan = await func.recent_otp_codes(telethon_session())
+    assert [code for code, _d, _r in scan.codes] == ["513425"]
 
 
 async def test_duplicate_codes_are_reported_once(scan_env):
@@ -232,10 +248,20 @@ async def _session():
     return telethon_session()
 
 
-async def test_pressing_d_shows_a_six_digit_code(scan_env, monkeypatch):
+REAL_MESSAGE = (
+    "Login code: 513425. Do not give this code to anyone, even if they say they "
+    "are from Telegram!\n\n"
+    "\u2757\ufe0fThis code can be used to log in to your Telegram account. "
+    "We never ask it for anything else.\n\n"
+    "If you didn't request this code by trying to log in on another device, "
+    "simply ignore this message."
+)
+
+
+async def test_pressing_d_shows_the_code_from_the_real_message(scan_env, monkeypatch):
     from Hack.plugins import callback as callback_plugin
 
-    client = ServiceClient([message("Login code: 481920", minutes_ago=1)])
+    client = ServiceClient([message(REAL_MESSAGE, minutes_ago=1)])
     use_client(scan_env, client)
     monkeypatch.setattr(callback_plugin, "ask_session", lambda conv: _session())
     conv = FakeConv()
@@ -248,7 +274,7 @@ async def test_pressing_d_shows_a_six_digit_code(scan_env, monkeypatch):
 
     await callback_plugin.otp_finder(FakeEvent())
 
-    assert "481920" in conv.status.text
+    assert "513425" in conv.status.text
     assert "6 digits" in conv.status.text
 
 

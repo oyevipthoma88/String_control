@@ -9,6 +9,7 @@ import html
 import re
 import unicodedata
 from collections.abc import Iterator, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
@@ -43,7 +44,9 @@ _DIGIT_TRANSLATION = str.maketrans(
         "৫": "5", "৬": "6", "৭": "7", "৮": "8", "৯": "9",
     }
 )
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_ZERO_WIDTH_RE = re.compile(
+    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]"
+)
 _GROUPED_DIGITS_RE = re.compile(
     r"(?<!\d)(\d{1,3}(?:[ \u00a0\u202f\u2011\-\u2010-\u2015]\d{1,3}){1,3})(?!\d)"
 )
@@ -55,10 +58,18 @@ _OTP_CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _OTP_PLAIN_RE = re.compile(r"(?<!\d)(\d{5,6})(?!\d)")
+# Separators a client may put between the digits of a code. Spaces, no-break
+# spaces, hyphens, dots, middle dots and slashes all appear in the wild.
+_OTP_SEP = "[\\s\u00a0\u202f\u2007\u2009\u00b7\u2010-\u2015\\-.,/]"
 # A maximal digit run with optional inline separators ("4 8 1 9 2 0", "48-19-20").
 # Newlines are excluded so unrelated numbers on separate lines never merge.
-_OTP_LOOSE_RE = re.compile(
-    r"(?<!\d)\d(?:[ \u00a0\u202f\u2011\u2010-\u2015.,/\-]?\d)*(?!\d)"
+_OTP_LOOSE_RE = re.compile(rf"(?<!\d)\d(?:{_OTP_SEP}{{0,2}}\d)*(?!\d)")
+# Same run, but harvested right after a code keyword so odd separators cannot
+# hide it ("Login code: 5\u2061 1 3 4 2 5").
+_OTP_ANCHOR_RE = re.compile(
+    r"(?:login\s*code|log[\s-]*in\s*code|verification\s*code|security\s*code|"
+    r"confirmation\s*code|one[\s-]*time\s*(?:code|password)|passcode|otp|code)",
+    re.IGNORECASE,
 )
 
 
@@ -176,16 +187,61 @@ def extract_otp(text: object) -> str | None:
         match = pattern.search(cleaned)
         if match:
             return match.group(1)
-    return _loose_otp(cleaned)
+    return _anchored_otp(cleaned) or _loose_otp(cleaned) or _first_line_otp(cleaned)
+
+
+def _digits(value: str) -> str:
+    return re.sub(r"\D", "", value)
+
+
+def _anchored_otp(cleaned: str) -> str | None:
+    """Harvest a code that directly follows a code keyword."""
+    pattern = re.compile(rf"[^0-9]{{0,12}}({_OTP_SEP}?\d(?:{_OTP_SEP}{{0,2}}\d){{3,6}})(?!\d)")
+    for anchor in _OTP_ANCHOR_RE.finditer(cleaned):
+        match = pattern.match(cleaned[anchor.end() : anchor.end() + 80])
+        if match:
+            digits = _digits(match.group(1))
+            if 4 <= len(digits) <= 6:
+                return digits
+    return None
 
 
 def _loose_otp(cleaned: str) -> str | None:
     """Find a 5-6 digit code that clients rendered with separators."""
     for match in _OTP_LOOSE_RE.finditer(cleaned):
-        digits = re.sub(r"\D", "", match.group(0))
+        digits = _digits(match.group(0))
         if 5 <= len(digits) <= 6:
             return digits
     return None
+
+
+def _first_line_otp(cleaned: str) -> str | None:
+    """Last resort: a first line that contains nothing but the code."""
+    first = cleaned.strip().splitlines()[0] if cleaned.strip() else ""
+    digits = _digits(first)
+    return digits if 5 <= len(digits) <= 6 else None
+
+
+def entity_texts(text: object, entities: object) -> list[str]:
+    """Return the text covered by each message entity (spoiler, code, bold...).
+
+    Telegram can wrap the login code in a spoiler entity; the entity slice is the
+    code itself even when the surrounding markup confuses the parser. Offsets use
+    UTF-16 code units, which is what ``encode("utf-16-le")`` gives us.
+    """
+    if not text or not entities:
+        return []
+    raw = str(text).encode("utf-16-le")
+    slices: list[str] = []
+    for entity in entities:
+        offset = getattr(entity, "offset", None)
+        length = getattr(entity, "length", None)
+        if not isinstance(offset, int) or not isinstance(length, int) or length <= 0:
+            continue
+        chunk = raw[offset * 2 : (offset + length) * 2]
+        with suppress(Exception):
+            slices.append(chunk.decode("utf-16-le"))
+    return slices
 
 
 def mask_digits(text: object, limit: int = 160) -> str:
