@@ -166,6 +166,33 @@ async def test_keyword_code_beats_a_newer_loose_number(scan_env):
     assert [code for code, _d, _r in scan.codes] == ["271233"]
 
 
+@pytest.mark.parametrize(
+    "fresh_text",
+    [
+        "Код для входа: 513425",
+        "Ваш код для входа в Telegram: 513425",
+        "Código de inicio de sesión: 513425",
+        "513425",
+        "513425 is your Telegram login code",
+    ],
+)
+async def test_fresh_code_wins_even_when_it_is_not_english_keyword_anchored(scan_env, fresh_text):
+    """A code in another language, or a bare code, must never lose to an older English one."""
+    client = ServiceClient(
+        [
+            message(fresh_text, minutes_ago=0, message_id=900),
+            message("Login code: 293181", minutes_ago=55, message_id=850),
+        ]
+    )
+    use_client(scan_env, client)
+
+    scan = await func.recent_otp_codes(telethon_session())
+
+    assert scan.codes[0][0] == "513425"
+    assert scan.codes[0][1] == NOW
+    assert "293181" in [code for code, _d, _r in scan.codes]
+
+
 async def test_duplicate_codes_are_reported_once(scan_env):
     client = ServiceClient(
         [
@@ -551,6 +578,24 @@ async def test_pressing_d_shows_the_code_from_the_real_message(scan_env, monkeyp
     assert "5 1 3 4 2 5" in conv.status.text
     assert "513425" in conv.status.text
     assert "Purana code" not in conv.status.text
+
+
+async def test_pressing_d_reports_a_fresh_russian_code_not_an_old_english_one(scan_env, monkeypatch):
+    client = ServiceClient(
+        [
+            fresh_message("Код для входа: 513425", minutes_ago=0, message_id=900),
+            message("Login code: 293181", minutes_ago=55, message_id=850),
+        ]
+    )
+    use_client(scan_env, client)
+    conv = FakeConv()
+    plugin = _press_d(monkeypatch, conv)
+
+    await plugin.otp_finder(FakeEvent())
+
+    assert "5 1 3 4 2 5" in conv.status.text
+    assert "293181" not in conv.status.text
+    assert "naya code nahi aaya" not in conv.status.text
 
 
 async def test_pressing_d_explains_when_no_code_is_present(scan_env, monkeypatch):

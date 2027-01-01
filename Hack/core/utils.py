@@ -52,10 +52,21 @@ _GROUPED_DIGITS_RE = re.compile(
     r"(?<!\d)(\d{1,3}(?:[ \u00a0\u202f\u2011\-\u2010-\u2015]\d{1,3}){1,3})(?!\d)"
 )
 
+# Words that introduce a login code. Telegram localises the service message, so
+# "Код для входа: 513425" must be anchored as well as "Login code: 513425" - a
+# newer code in another language must never lose to an older English one.
+_CODE_KEYWORDS = (
+    r"login\s*code|log[\s-]*in\s*code|verification\s*code|security\s*code|"
+    r"confirmation\s*code|one[\s-]*time\s*(?:code|password)|passcode|otp|code|"
+    # Russian / Ukrainian
+    r"код(?:\s+(?:для\s+входа|подтверждения|входа|безопасности))?|"
+    # Spanish / Portuguese
+    r"c[oó]digo(?:\s+de\s+(?:inicio\s+de\s+sesi[oó]n|verificaci[oó]n|acceso|seguridad))?|"
+    # Turkish, Indonesian/Malay, Arabic, Persian, Hindi
+    r"giri[şs]\s*kodu|do[ğg]rulama\s*kodu|kode|kod|رمز(?:\s+الدخول)?|کد|कोड"
+)
 _OTP_CONTEXT_RE = re.compile(
-    r"(?:login\s*code|log[\s-]*in\s*code|verification\s*code|security\s*code|"
-    r"confirmation\s*code|one[\s-]*time\s*(?:code|password)|passcode|otp|code)"
-    r"[^0-9]{0,20}(?<!\d)(\d{4,6})(?!\d)",
+    rf"(?:{_CODE_KEYWORDS})[^0-9]{{0,20}}(?<!\d)(\d{{4,6}})(?!\d)",
     re.IGNORECASE,
 )
 _OTP_PLAIN_RE = re.compile(r"(?<!\d)(\d{5,6})(?!\d)")
@@ -70,9 +81,10 @@ _OTP_LOOSE_RE = re.compile(rf"(?<!\d)\d(?:{_OTP_SEP}{{0,2}}\d)*(?!\d)")
 # An IPv4 address such as 5.19.71.3 is six digits once the dots are dropped, so
 # it must never be read as a code.
 _IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
-_OTP_ANCHOR_RE = re.compile(
-    r"(?:login\s*code|log[\s-]*in\s*code|verification\s*code|security\s*code|"
-    r"confirmation\s*code|one[\s-]*time\s*(?:code|password)|passcode|otp|code)",
+_OTP_ANCHOR_RE = re.compile(rf"(?:{_CODE_KEYWORDS})", re.IGNORECASE)
+# "513425 is your Telegram login code": the code can also come before the keyword.
+_OTP_BEFORE_RE = re.compile(
+    rf"(?<!\d)(\d(?:{_OTP_SEP}{{0,2}}\d){{3,6}})(?!\d)[^0-9]{{0,24}}(?:{_CODE_KEYWORDS})",
     re.IGNORECASE,
 )
 
@@ -212,7 +224,7 @@ def _digits(value: str) -> str:
 
 
 def _anchored_otp(cleaned: str) -> str | None:
-    """Harvest a code that directly follows a code keyword."""
+    """Harvest a code that directly follows - or precedes - a code keyword."""
     pattern = re.compile(rf"[^0-9]{{0,12}}({_OTP_SEP}?\d(?:{_OTP_SEP}{{0,2}}\d){{3,6}})(?!\d)")
     for anchor in _OTP_ANCHOR_RE.finditer(cleaned):
         match = pattern.match(cleaned[anchor.end() : anchor.end() + 80])
@@ -220,6 +232,11 @@ def _anchored_otp(cleaned: str) -> str | None:
             digits = _digits(match.group(1))
             if 4 <= len(digits) <= 6:
                 return digits
+    before = _OTP_BEFORE_RE.search(cleaned)
+    if before and not _IPV4_RE.match(before.group(1)):
+        digits = _digits(before.group(1))
+        if 4 <= len(digits) <= 6:
+            return digits
     return None
 
 

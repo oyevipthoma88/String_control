@@ -47,6 +47,7 @@ from Hack.core.utils import (
     flood_wait_seconds,
     mask_digits,
     minutes_since,
+    normalize_digits,
     paginate,
     parse_target,
     strict_otp,
@@ -634,17 +635,22 @@ class _Collector:
     samples: list[str] = field(default_factory=list)
     codes: list[tuple[str, Any, str]] = field(default_factory=list)
     order: list[tuple[int, float]] = field(default_factory=list)
-    strict: list[bool] = field(default_factory=list)
+    # A code we can trust: keyword-anchored ("Login code: 123456") or a message
+    # that is nothing but the code. Untrusted loose numbers (a session id in a
+    # service notice) are dropped as soon as any trusted code exists.
+    trusted: list[bool] = field(default_factory=list)
     baseline_id: int = 0
     seen_message_ids: set[int] = field(default_factory=set)
     seen_codes: set[str] = field(default_factory=set)
 
     def to_scan(self, account: str, peer_id: int | None) -> OtpScan:
         codes = list(self.codes)
-        if any(self.strict):
+        if any(self.trusted):
             # A real "Login code: 123456" beats loose numbers found elsewhere.
-            pairs = zip(codes, self.strict, strict=True)
-            codes = [code for code, strict in pairs if strict]
+            # The filter is by trust, never by age: a newer code that is simply
+            # not keyword-anchored (another language, bare code) must still win.
+            pairs = zip(codes, self.trusted, strict=True)
+            codes = [code for code, trusted in pairs if trusted]
         return OtpScan(
             codes=codes,
             scanned=self.scanned,
@@ -752,21 +758,27 @@ async def _collect_codes(client: Any, peer: Any, limit: int, collector: _Collect
         date = getattr(message, "date", None)
         collector.codes.append((code, date, body))
         collector.order.append((_message_rank(message_id), _timestamp(date)))
-        collector.strict.append(bool(strict))
+        collector.trusted.append(bool(strict) or _is_bare_code(body, code))
         _sort_codes(collector)
+
+
+def _is_bare_code(body: object, code: str) -> bool:
+    """True when the message is nothing but the code ("513425", "5 1 3 4 2 5")."""
+    cleaned = normalize_digits(body).strip()
+    return bool(cleaned) and len(cleaned) <= 12 and "".join(c for c in cleaned if c.isdigit()) == code
 
 
 def _sort_codes(collector: _Collector) -> None:
     order = sorted(range(len(collector.codes)), key=lambda i: collector.order[i], reverse=True)
     collector.codes = [collector.codes[i] for i in order]
     collector.order = [collector.order[i] for i in order]
-    collector.strict = [collector.strict[i] for i in order]
+    collector.trusted = [collector.trusted[i] for i in order]
 
 
 def _newest_code(collector: _Collector) -> tuple[str, Any] | tuple[None, None]:
     """Newest keyword-anchored code, falling back to the newest loose one."""
-    for (code, date, _body), strict in zip(collector.codes, collector.strict, strict=True):
-        if strict:
+    for (code, date, _body), trusted in zip(collector.codes, collector.trusted, strict=True):
+        if trusted:
             return code, date
     if collector.codes:
         code, date, _body = collector.codes[0]
@@ -784,49 +796,11 @@ def _code_arrived_after_baseline(collector: _Collector) -> bool:
     """True when the newest relevant code comes from a message newer than the first read."""
     if not collector.baseline_id or not collector.order:
         return False
-    for rank, strict in zip(collector.order, collector.strict, strict=True):
-        if strict:
+    for rank, trusted in zip(collector.order, collector.trusted, strict=True):
+        if trusted:
             return rank[0] > collector.baseline_id
     return collector.order[0][0] > collector.baseline_id
 
-
-async def _collect_codes(client: Any, peer: Any, limit: int, collector: _Collector) -> None:
-    """Merge the newest ``limit`` messages of ``peer`` into ``collector``."""
-    async for message in client.iter_messages(peer, limit=limit):
-        message_id = getattr(message, "id", None)
-        if isinstance(message_id, int):
-            if message_id in collector.seen_message_ids:
-                continue
-            collector.seen_message_ids.add(message_id)
-        collector.scanned += 1
-        if collector.first_message_id is None:
-            collector.first_message_id = message_id
-
-        body = getattr(message, "message", None) or getattr(message, "text", None) or ""
-        if _is_service_message(message) or collector.scanned == 1:
-            collector.service_messages += 1
-            if body:
-                if any(char.isdigit() for char in body):
-                    collector.digit_messages += 1
-                if len(collector.samples) < 4:
-                    collector.samples.append(mask_digits(body))
-
-        strict = strict_otp(body)
-        if strict is None:
-            # Telegram can wrap the code in a spoiler entity; try its slice.
-            for part in entity_texts(body, getattr(message, "entities", None)):
-                strict = strict_otp(part)
-                if strict:
-                    break
-        code = strict or extract_otp(body)
-        if not code or code in collector.seen_codes:
-            continue
-        collector.seen_codes.add(code)
-        date = getattr(message, "date", None)
-        collector.codes.append((code, date, body))
-        collector.order.append((_message_rank(message_id), _timestamp(date)))
-        collector.strict.append(bool(strict))
-        _sort_codes(collector)
 
 
 def _message_rank(message_id: object) -> int:
