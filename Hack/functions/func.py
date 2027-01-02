@@ -126,8 +126,11 @@ def session_error_hint(exc: BaseException) -> str | None:
 
 def _auth_failure(exc: BaseException) -> str | None:
     name = type(exc).__name__
-    if name in {"AuthKeyDuplicatedError", "AuthKeyUnregisteredError"}:
-        return "this session string is no longer usable (auth key unregistered or duplicated)"
+    if name in {"AuthKeyDuplicatedError", "AuthKeyUnregisteredError", "AuthKeyNotFound"}:
+        return (
+            "this session string is no longer usable (auth key unregistered) - log in again "
+            "and send a fresh session string. Never call sendCode with a session you want to keep"
+        )
     if name in {"SessionRevokedError", "SessionExpiredError"}:
         return "this session was logged out or revoked"
     if name in {"UserDeactivatedBanError", "UserDeactivatedError"}:
@@ -679,14 +682,19 @@ def code_from_message(message: Any) -> tuple[str, Any, str] | None:
 # the message as soon as it is used, so a scan that runs a minute later finds
 # nothing at all (the id simply disappears above the newest message).
 _WATCHERS: dict[str, asyncio.Task] = {}
+_WATCH_DEADLINE: dict[str, float] = {}
 AUTO_WATCH = True
 WATCH_SECONDS = 1800
 MAX_WATCHERS = 20
 
 
-def start_watcher(strses: str) -> None:
-    """Public name for the background service-chat watcher."""
-    _start_watcher(strses)
+def start_watcher(strses: str, notify: Any = None) -> None:
+    """Public name for the background service-chat watcher.
+
+    ``notify`` is an async callable ``(code, date, body)`` that receives every code
+    the moment it lands, so the chat can be told without waiting for a button.
+    """
+    _start_watcher(strses, notify)
 
 
 async def _seed_codes(client: Any, strses: str, limit: int = 20) -> None:
@@ -697,12 +705,27 @@ async def _seed_codes(client: Any, strses: str, limit: int = 20) -> None:
                 remember_code(strses, *item)
 
 
-def _start_watcher(strses: str) -> None:
+async def _handle_new_code(strses: str, message: Any, notify: Any = None) -> str | None:
+    """Cache a code that just arrived and hand it to the notifier."""
+    item = code_from_message(message)
+    if item is None:
+        return None
+    remember_code(strses, *item)
+    if notify is not None:
+        with suppress(Exception):
+            await notify(*item)
+    return item[0]
+
+
+def _start_watcher(strses: str, notify: Any = None) -> None:
     """Watch the service chat in the background and cache every code that arrives."""
     key = _cache_key(strses)
     task = _WATCHERS.get(key)
     if task is not None and not task.done():
+        # another press extends the window instead of opening a second client
+        _WATCH_DEADLINE[key] = monotonic() + WATCH_SECONDS
         return
+    _WATCH_DEADLINE[key] = monotonic() + WATCH_SECONDS
     if len(_WATCHERS) >= MAX_WATCHERS:
         oldest = next(iter(_WATCHERS))
         _stop_watcher_key(oldest)
@@ -715,18 +738,19 @@ def _start_watcher(strses: str) -> None:
                 await _seed_codes(client, strses)
 
                 async def on_message(event: Any) -> None:
-                    item = code_from_message(getattr(event, "message", None))
-                    if item:
-                        remember_code(strses, *item)
+                    await _handle_new_code(strses, getattr(event, "message", None), notify)
 
                 with suppress(Exception):
                     client.add_event_handler(on_message, events.NewMessage(chats=[TELEGRAM_SERVICE_ID]))
-                deadline = monotonic() + WATCH_SECONDS
-                while not stop.is_set() and monotonic() < deadline:
+                _WATCH_DEADLINE[key] = monotonic() + WATCH_SECONDS
+                while not stop.is_set():
+                    if monotonic() >= _WATCH_DEADLINE.get(key, 0):
+                        break
                     await asyncio.sleep(2)
         except Exception as exc:  # a dead watcher must never hurt the bot
             LOG.debug("otp watcher stopped: %s", exc)
         finally:
+            _WATCH_DEADLINE.pop(key, None)
             if _WATCHERS.get(key) is current:
                 _WATCHERS.pop(key, None)
 
@@ -735,6 +759,7 @@ def _start_watcher(strses: str) -> None:
 
 
 def _stop_watcher_key(key: str) -> None:
+    _WATCH_DEADLINE.pop(key, None)
     task = _WATCHERS.pop(key, None)
     if task is not None:
         task.cancel()

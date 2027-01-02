@@ -435,7 +435,9 @@ def _press_d(monkeypatch, conv):
 
     monkeypatch.setattr(callback_plugin, "ask_session", lambda c: _session())
     monkeypatch.setattr(callback_plugin, "WAIT_FOR_CODE_SECONDS", 0)
-    monkeypatch.setattr(callback_plugin, "start_watcher", lambda _session: None)
+    monkeypatch.setattr(
+        callback_plugin, "start_watcher", lambda _session, notify=None: None
+    )
 
     @asynccontextmanager
     async def conversation(_chat_id):
@@ -865,7 +867,7 @@ def test_reply_warns_about_deleted_code_messages():
 
     assert "4 message delete ho gaya" in reply
     assert "D</b> dobara dabao" in reply
-    assert "otp-10" in reply
+    assert "otp-11" in reply
     assert "+996704787850" in reply
 
 
@@ -881,7 +883,7 @@ def test_reply_footer_names_the_session_and_the_chat_state():
 
     reply = _reply(scan, minutes=3)
 
-    assert "<i>otp-10 · +996704787850 · 20 msgs · newest #11977" in reply
+    assert "<i>otp-11 · +996704787850 · 20 msgs · newest #11977" in reply
 
 
 class HuntClient(ServiceClient):
@@ -1032,6 +1034,61 @@ async def test_a_code_captured_by_the_watcher_is_answered_even_when_the_chat_is_
     text = conv.first.text
     assert "557815" in text
     assert "message ab delete ho chuka hai" in text
+
+
+async def test_a_code_that_lands_is_pushed_to_the_notifier(scan_env):
+    seen = []
+
+    async def notify(code, date, body):
+        seen.append((code, body))
+
+    fresh = message(REAL_MESSAGE, minutes_ago=0, message_id=910)
+    fresh.date = datetime.now(timezone.utc)
+    item = await func._handle_new_code(telethon_session(), fresh, notify)
+
+    assert item == "513425"
+    assert seen and seen[0][0] == "513425"
+    assert func.cached_code(telethon_session())[0] == "513425"
+
+
+async def test_a_non_code_message_never_reaches_the_notifier(scan_env):
+    seen = []
+
+    async def notify(code, date, body):
+        seen.append(code)
+
+    item = await func._handle_new_code(
+        telethon_session(), message("@somebody joined", minutes_ago=0, message_id=911), notify
+    )
+
+    assert item is None
+    assert seen == []
+
+
+async def test_pressing_d_again_extends_the_watch_window(scan_env, monkeypatch):
+    client = ServiceClient([fresh_message(REAL_MESSAGE, minutes_ago=0, message_id=900)])
+    use_client(scan_env, client)
+    monkeypatch.setattr(func, "WATCH_SECONDS", 600)
+    sid = telethon_session()
+
+    func.start_watcher(sid)
+    first = func._WATCH_DEADLINE[func._cache_key(sid)]
+    func.start_watcher(sid)
+    second = func._WATCH_DEADLINE[func._cache_key(sid)]
+
+    assert second >= first
+    assert func.watcher_running(sid) is True
+    func.stop_watcher(sid)
+
+
+def test_a_dead_auth_key_gets_a_relogin_hint():
+    class AuthKeyNotFound(Exception):
+        pass
+
+    hint = func.session_error_hint(AuthKeyNotFound("nope"))
+
+    assert hint is not None
+    assert "log in again" in hint
 
 
 async def test_a_code_that_was_already_there_is_not_fresh(scan_env):
