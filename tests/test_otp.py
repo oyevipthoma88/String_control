@@ -18,6 +18,12 @@ from session_fixtures import telethon_session
 NOW = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
 
 
+def _reply(scan, minutes: int = 3) -> str:
+    from Hack.plugins import callback as callback_plugin
+
+    return callback_plugin._otp_reply(scan, minutes)
+
+
 def message(
     text: str,
     minutes_ago: int = 0,
@@ -100,7 +106,9 @@ def scan_env(monkeypatch):
     monkeypatch.setattr(
         env, "CONFIG", replace(env.CONFIG, action_delay=0, broadcast_delay=0)
     )
+    func._CODE_CACHE.clear()
     yield monkeypatch
+    func._CODE_CACHE.clear()
 
 
 def use_client(monkeypatch, client) -> None:
@@ -759,6 +767,99 @@ async def test_wait_progress_is_reported_while_polling(scan_env, monkeypatch):
 
     assert ticks
     assert ticks == sorted(ticks)
+
+
+async def test_a_deleted_code_is_answered_from_the_cache(scan_env):
+    """Telegram deletes a login-code message once it is used; the bot must remember."""
+    client = ServiceClient([fresh_message(REAL_MESSAGE, minutes_ago=0, message_id=900)])
+    use_client(scan_env, client)
+
+    first = await func.recent_otp_codes(telethon_session())
+    assert [code for code, _d, _b in first.codes] == ["513425"]
+
+    # same session, but the code message is gone and only an older code remains
+    client.messages = [message("Login code: 111111", minutes_ago=90, message_id=800)]
+    second = await func.recent_otp_codes(telethon_session())
+
+    assert second.fresh is False
+    assert second.cached is not None
+    assert second.cached[0] == "513425"
+
+    reply = _reply(second, minutes=3)
+    assert "513425" in reply
+    assert "message ab delete ho chuka hai" in reply
+
+
+async def test_a_stale_cached_code_is_not_used(scan_env, monkeypatch):
+    client = ServiceClient([fresh_message(REAL_MESSAGE, minutes_ago=0, message_id=900)])
+    use_client(scan_env, client)
+    await func.recent_otp_codes(telethon_session())
+
+    monkeypatch.setattr(func, "CODE_CACHE_SECONDS", 0)
+    client.messages = [message("Login code: 111111", minutes_ago=90, message_id=800)]
+    again = await func.recent_otp_codes(telethon_session())
+
+    assert again.cached is None
+
+
+async def test_scan_reports_the_newest_message_and_the_deleted_gap(scan_env):
+    client = ServiceClient(
+        [
+            message("@somebody", minutes_ago=0, message_id=1005),
+            message("Login code: 513425", minutes_ago=30, message_id=1000),
+        ]
+    )
+    use_client(scan_env, client)
+
+    scan = await func.recent_otp_codes(telethon_session())
+
+    assert scan.latest_id == 1005
+    assert scan.latest_body == "@somebody"
+    assert scan.newest_code_id == 1000
+    assert scan.deleted_after_code == 4
+
+
+def test_deleted_messages_after_the_newest_code_are_counted(scan_env):
+    collector = func._Collector()
+    func._collect_message(message("Login code: 513425", minutes_ago=5, message_id=1000), collector)
+    func._collect_message(message("@somebody", minutes_ago=1, message_id=1005), collector)
+
+    assert collector.newest_code_id() == 1000
+    assert collector.deleted_after_code() == 4
+
+
+def test_reply_warns_about_deleted_code_messages():
+    scan = func.OtpScan(
+        codes=[("700399", NOW - timedelta(days=1), "Login code: 700399")],
+        scanned=20,
+        account="Apex (+996704787850)",
+        latest_id=11977,
+        latest_date=NOW,
+        deleted_after_code=4,
+        fresh=False,
+    )
+
+    reply = _reply(scan, minutes=3)
+
+    assert "4 message delete ho gaya" in reply
+    assert "D</b> dobara dabao" in reply
+    assert "otp-9" in reply
+    assert "+996704787850" in reply
+
+
+def test_reply_footer_names_the_session_and_the_chat_state():
+    scan = func.OtpScan(
+        codes=[("513425", NOW, "Login code: 513425")],
+        scanned=20,
+        account="Apex (+996704787850)",
+        latest_id=11977,
+        latest_date=NOW,
+        fresh=True,
+    )
+
+    reply = _reply(scan, minutes=3)
+
+    assert "<i>otp-9 · +996704787850 · 20 msgs · newest #11977" in reply
 
 
 async def test_a_code_that_was_already_there_is_not_fresh(scan_env):

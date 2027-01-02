@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/oyevipthoma88/String_control/actions/workflows/ci.yml/badge.svg)](https://github.com/oyevipthoma88/String_control/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/tests-234%20passing-brightgreen.svg)](tests)
+[![Tests](https://img.shields.io/badge/tests-240%20passing-brightgreen.svg)](tests)
 
 A Telegram bot that takes a **Telethon** (`1…`) or **Pyrogram** (base64url) string
 session and runs account tools against it: account inspection, session revocation,
@@ -174,3 +174,20 @@ MIT
 * every D reply ends with the **whole login-code message, verbatim**
   (`Login code: 995497. Do not give this code to anyone…`), so the code is
   readable even if extraction ever breaks
+
+### Why a code can be missing: Telegram deletes the message
+
+A login-code message in the `777000` chat is removed once the code is used, so a
+gap in the message ids is normal - in the reporting account ids `11973..11976`
+were exactly such deleted codes. D now handles that in three ways:
+
+* `OtpScan.deleted_after_code` counts the ids that must have sat above the newest
+  code and are gone; the reply then says `N message delete ho gaya` and asks for a
+  fresh tap so the code is caught live
+* the code the bot saw is kept in memory for 15 minutes (`func.cached_code`), so a
+  code whose message is deleted right after delivery is still answered
+* the footer of every reply names the build, the session phone, the newest message
+  id and the deleted count, e.g.
+  `otp-9 · +996704787850 · 20 msgs · newest #11977 12 h ago · 4 deleted`
+  - if that footer shows an old id while a code was just requested, the session
+  belongs to a different account
