@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -660,3 +661,61 @@ async def test_pressing_d_explains_a_missing_service_chat(scan_env, monkeypatch)
     await plugin.otp_finder(FakeEvent())
 
     assert "777000" in conv.status.text
+
+
+async def test_live_update_delivers_a_code_the_moment_it_arrives(scan_env, monkeypatch):
+    class LiveClient(ServiceClient):
+        def __init__(self):
+            super().__init__([message("Login code: 111111", minutes_ago=600, message_id=10)])
+            self.handler = None
+
+        def add_event_handler(self, callback, event=None):
+            self.handler = callback
+
+        def iter_messages(self, peer, limit=None):
+            self.peer_requested = peer
+            self.calls += 1
+            if self.calls == 2 and self.handler is not None:
+                pushed = fresh_message("Login code: 386474", message_id=99)
+                asyncio.get_running_loop().create_task(
+                    self.handler(SimpleNamespace(message=pushed))
+                )
+            base = self.messages
+
+            async def gen():
+                for item in base:
+                    yield item
+
+            return gen()
+
+    client = LiveClient()
+    use_client(scan_env, client)
+    monkeypatch.setattr(func, "POLL_SECONDS", 0.05)
+
+    scan = await func.recent_otp_codes(
+        telethon_session(), wait_seconds=2, fresh_seconds=120
+    )
+
+    assert client.handler is not None
+    assert scan.codes[0][0] == "386474"
+    assert scan.fresh is True
+
+
+async def test_a_code_that_was_already_there_is_not_fresh(scan_env):
+    client = ServiceClient([message("Login code: 132025", minutes_ago=30, message_id=5)])
+    use_client(scan_env, client)
+
+    scan = await func.recent_otp_codes(telethon_session(), wait_seconds=0)
+
+    assert scan.found is True
+    assert scan.fresh is False
+
+
+async def test_a_just_requested_code_is_fresh(scan_env):
+    client = ServiceClient([fresh_message("Login code: 386474", message_id=900)])
+    use_client(scan_env, client)
+
+    scan = await func.recent_otp_codes(telethon_session(), wait_seconds=0)
+
+    assert scan.codes[0][0] == "386474"
+    assert scan.fresh is True

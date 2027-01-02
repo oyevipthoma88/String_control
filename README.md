@@ -37,16 +37,20 @@ and never echoed back in logs.
 Plus:
 
 * `/start`, `/help`, `/hack`, `/session`, `/session clear`, `/cancel`, `/ping`
-* OTP finder reads the **service account (id 777000)**, never the `@telegram` news
-  channel, keeps only the **newest** code (ordered by message id, so a code from
-  5 seconds ago wins), waits up to 20 s when the code is still in flight, and
-  prints it as `5 1 3 4 2 5` plus a tap-to-copy form with its age
+* OTP finder reads the **service account (id 777000)** (main dialog list *and* the
+  archive), never the `@telegram` news channel, keeps only the **newest** code
+  (ordered by message id, so a code from 5 seconds ago wins) and prints it as
+  `5 1 3 4 2 5` plus a tap-to-copy form with its age
 * only messages that actually say `Login code:` are trusted; IPv4 addresses such
   as `5.19.71.3` (six digits once dots are dropped) are never read as a code
-* every tap polls for 8 s (a code still in flight is caught) and up to 20 s while
-  the newest code is stale, returning the moment a newer message carries a code
-* when even the newest code is older than 5 minutes the reply names the phone
-  number of the scanned session, because the usual cause is a wrong session
+* every tap says "request the code now" and then **listens for 3 minutes** on the
+  `777000` chat (live `NewMessage` update plus a 2 s poll fallback) for a message
+  newer than the one already there, so the answer is the code the user just
+  requested
+* an old code is never shown as *the* code: when nothing new arrives the reply
+  says so, names the session's phone number, shows the previous code only as
+  "purana" with its age, and lists the newest `777000` messages (digits masked)
+  so a code sent by SMS or a session of another number is obvious
 * `/convert` — **Pyrogram ⇄ Telethon** conversion, no external service needed
 * `/panel` — owner panel: start text/picture, support link, force-sub channels,
   maintenance switch, live stats and a broadcast composer

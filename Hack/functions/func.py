@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any
 
-from telethon import TelegramClient, errors, functions
+from telethon import TelegramClient, errors, events, functions
 from telethon.sessions import StringSession
 from telethon.tl.functions.account import DeleteAccountRequest, GetPasswordRequest
 from telethon.tl.functions.auth import ResetAuthorizationsRequest
@@ -576,6 +576,10 @@ class OtpScan:
     first_message_id: int | None = None
     seen_ids: set[int] = field(default_factory=set)
     seen_codes: set[str] = field(default_factory=set)
+    # True when the newest code is younger than fresh_seconds or arrived after the
+    # first read: that is the code the user is requesting right now. A code that
+    # was already there before the wait belongs to an earlier login attempt.
+    fresh: bool = False
 
     @property
     def found(self) -> bool:
@@ -647,7 +651,7 @@ class _Collector:
     seen_message_ids: set[int] = field(default_factory=set)
     seen_codes: set[str] = field(default_factory=set)
 
-    def to_scan(self, account: str, peer_id: int | None) -> OtpScan:
+    def to_scan(self, account: str, peer_id: int | None, *, fresh: bool = False) -> OtpScan:
         codes = list(self.codes)
         if any(self.trusted):
             # A real "Login code: 123456" beats loose numbers found elsewhere.
@@ -666,6 +670,7 @@ class _Collector:
             first_message_id=self.first_message_id,
             seen_ids=set(self.seen_message_ids),
             seen_codes=set(self.seen_codes),
+            fresh=fresh,
         )
 
 
@@ -708,10 +713,26 @@ async def recent_otp_codes(
         await _collect_codes(client, peer, limit, collector)
         collector.baseline_id = collector.first_message_id or 0
 
+        # Listen for the code while waiting instead of only polling: Telegram pushes
+        # the service message the moment the user requests it, so the answer is
+        # instant and a message that is edited or deleted seconds later is still
+        # caught. Polling stays on as the fallback.
+        incoming: asyncio.Queue = asyncio.Queue()
+
+        async def _on_service_message(event: Any) -> None:
+            message = getattr(event, "message", None)
+            if message is not None and _is_service_message(message):
+                incoming.put_nowait(message)
+
+        add_handler = getattr(client, "add_event_handler", None)
+        if add_handler is not None:
+            with suppress(Exception):
+                add_handler(_on_service_message, events.NewMessage())
+
         # Always give a code that is still in flight a short settle window: pressing
         # D right after requesting a code is the normal flow, and the message may
         # land a few seconds later than the first read. While the newest code is
-        # still stale, keep polling for the full wait window instead.
+        # still stale, keep waiting for the full window instead.
         settle_deadline = monotonic() + max(0.0, settle_seconds)
         deadline = monotonic() + max(0.0, wait_seconds)
         while True:
@@ -722,48 +743,65 @@ async def recent_otp_codes(
                 break
             if collector.codes and now >= settle_deadline and _newest_is_fresh(collector, fresh_seconds):
                 break
-            await asyncio.sleep(POLL_SECONDS)
+            pushed = await _next_message(incoming, POLL_SECONDS)
+            if pushed is not None:
+                _collect_message(pushed, collector)
+            while not incoming.empty():
+                _collect_message(incoming.get_nowait(), collector)
             await _collect_codes(client, peer, POLL_MESSAGES, collector)
-        return collector.to_scan(account, peer_id)
+        fresh = _code_arrived_after_baseline(collector) or _newest_is_fresh(collector, fresh_seconds)
+        return collector.to_scan(account, peer_id, fresh=fresh)
 
 
 async def _collect_codes(client: Any, peer: Any, limit: int, collector: _Collector) -> None:
     """Merge the newest ``limit`` messages of ``peer`` into ``collector``."""
     async for message in client.iter_messages(peer, limit=limit):
-        message_id = getattr(message, "id", None)
-        if isinstance(message_id, int):
-            if message_id in collector.seen_message_ids:
-                continue
-            collector.seen_message_ids.add(message_id)
-        collector.scanned += 1
-        if collector.first_message_id is None:
-            collector.first_message_id = message_id
+        _collect_message(message, collector)
 
-        body = getattr(message, "message", None) or getattr(message, "text", None) or ""
-        if _is_service_message(message) or collector.scanned == 1:
-            collector.service_messages += 1
-            if body:
-                if any(char.isdigit() for char in body):
-                    collector.digit_messages += 1
-                if len(collector.samples) < 4:
-                    collector.samples.append(mask_digits(body))
 
-        strict = strict_otp(body)
-        if strict is None:
-            # Telegram can wrap the code in a spoiler entity; try its slice.
-            for part in entity_texts(body, getattr(message, "entities", None)):
-                strict = strict_otp(part)
-                if strict:
-                    break
-        code = strict or extract_otp(body)
-        if not code or code in collector.seen_codes:
-            continue
-        collector.seen_codes.add(code)
-        date = getattr(message, "date", None)
-        collector.codes.append((code, date, body))
-        collector.order.append((_message_rank(message_id), _timestamp(date)))
-        collector.trusted.append(bool(strict) or _is_bare_code(body, code))
-        _sort_codes(collector)
+def _collect_message(message: Any, collector: _Collector) -> None:
+    """Merge one service-chat message into ``collector``."""
+    message_id = getattr(message, "id", None)
+    if isinstance(message_id, int):
+        if message_id in collector.seen_message_ids:
+            return
+        collector.seen_message_ids.add(message_id)
+    collector.scanned += 1
+    if collector.first_message_id is None:
+        collector.first_message_id = message_id
+
+    body = getattr(message, "message", None) or getattr(message, "text", None) or ""
+    if _is_service_message(message) or collector.scanned == 1:
+        collector.service_messages += 1
+        if body:
+            if any(char.isdigit() for char in body):
+                collector.digit_messages += 1
+            if len(collector.samples) < 4:
+                collector.samples.append(mask_digits(body))
+
+    strict = strict_otp(body)
+    if strict is None:
+        # Telegram can wrap the code in a spoiler entity; try its slice.
+        for part in entity_texts(body, getattr(message, "entities", None)):
+            strict = strict_otp(part)
+            if strict:
+                break
+    code = strict or extract_otp(body)
+    if not code or code in collector.seen_codes:
+        return
+    collector.seen_codes.add(code)
+    date = getattr(message, "date", None)
+    collector.codes.append((code, date, body))
+    collector.order.append((_message_rank(message_id), _timestamp(date)))
+    collector.trusted.append(bool(strict) or _is_bare_code(body, code))
+    _sort_codes(collector)
+
+
+async def _next_message(incoming: asyncio.Queue, timeout: float) -> Any | None:
+    """Wait for a pushed service message, or for ``timeout`` seconds."""
+    with suppress(asyncio.TimeoutError):
+        return await asyncio.wait_for(incoming.get(), timeout=max(0.0, timeout))
+    return None
 
 
 def _is_bare_code(body: object, code: str) -> bool:

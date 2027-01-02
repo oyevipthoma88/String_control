@@ -16,7 +16,6 @@ from Hack import bot
 from Hack.core.utils import (
     chunk_text,
     esc,
-    minutes_since,
     parse_target,
     relative_time,
     spaced_digits,
@@ -51,16 +50,15 @@ from Hack.helpers import (
 
 LOG = logging.getLogger(__name__)
 
-# A login code older than this is almost certainly not the one the user wants.
+# A login code younger than this is the one the user just requested.
 FRESH_CODE_SECONDS = 120
-# How long to wait for a code that is still in flight when D is pressed.
-WAIT_FOR_CODE_SECONDS = 45.0
-# Always poll this long, even when a code already exists: the fresh one may land
-# a few seconds after the scan starts.
-SETTLE_SECONDS = 8.0
-# From here on the code is reported as old, with the account's phone number so a
-# session/account mismatch is obvious.
-OLD_CODE_SECONDS = 300
+# How long to wait for the code the user is requesting right now. The user has to
+# open Telegram, type the phone number and request the code after pressing D, so
+# the window covers that whole step.
+WAIT_FOR_CODE_SECONDS = 180.0
+# Always keep watching this long, even when a code already exists: the fresh one
+# may land a few seconds after the scan starts.
+SETTLE_SECONDS = 4.0
 
 BROADCAST_BUTTONS = [
     [Button.inline("👥 Groups", data="BC_GROUPS", style="primary")],
@@ -176,7 +174,12 @@ async def otp_finder(event) -> None:
         session = await ask_session(conv)
         if not session:
             return
-        status = await progress_reporter(conv, "🔍 Latest code dhoondh raha hoon…")
+        minutes = int(WAIT_FOR_CODE_SECONDS // 60)
+        status = await progress_reporter(
+            conv,
+            "📲 <b>Ab is number se login code request karo.</b>\n"
+            f"Main {minutes} min tak 777000 chat me naya code dekh raha hoon…",
+        )
         try:
             scan = await recent_otp_codes(
                 session,
@@ -198,17 +201,20 @@ async def otp_finder(event) -> None:
 
         code, when, _body = scan.codes[0]
         aged = relative_time(when)
-        age = minutes_since(when)
-        text = f"<pre>{esc(spaced_digits(code))}</pre>\n<code>{esc(code)}</code> · {esc(aged)}"
-        if age is not None and age * 60 > OLD_CODE_SECONDS:
+        if not scan.fresh:
+            # A code that was already in the chat before the wait is the previous
+            # login's code. Never present it as the answer.
             who = f" ({esc(phone)})" if (phone := _phone_of(scan.account)) else ""
-            text += (
-                f"\n⚠️ Is account{who} me koi naya code nahi aaya "
-                f"(newest {esc(aged)}).\n"
-                "Jo number code receive kar raha hai, uska session do."
+            return await status(
+                "❌ <b>Naya code nahi aaya</b>\n"
+                f"{minutes} min tak 777000 chat me koi naya code nahi aaya.\n\n"
+                f"Is session{who} ka <b>purana</b> code: <code>{esc(code)}</code> · {esc(aged)}\n"
+                "Agar isi number se login kar rahe ho to code SMS pe aaya hoga; "
+                "warna ye session kisi dusre number ka hai."
                 + _recent_chat_evidence(scan)
             )
-        await status(text)
+
+        await status(f"<pre>{esc(spaced_digits(code))}</pre>\n<code>{esc(code)}</code> · {esc(aged)}")
         await log_event("🔍 OTP scanned", await _sender(event))
 
 
