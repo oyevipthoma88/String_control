@@ -68,7 +68,7 @@ WAIT_FOR_CODE_SECONDS = 180.0
 SETTLE_SECONDS = 4.0
 
 # Printed in every D reply so a stale deployment is visible at a glance.
-OTP_ENGINE = "otp-10"
+OTP_ENGINE = "otp-11"
 
 BROADCAST_BUTTONS = [
     [Button.inline("👥 Groups", data="BC_GROUPS", style="primary")],
@@ -220,7 +220,7 @@ async def otp_finder(event) -> None:
                 )
             return await _fail(conv, exc)
 
-        start_watcher(session)
+        start_watcher(session, notify=_otp_notifier(event.chat_id))
         await status(_otp_reply(scan, minutes))
         await log_event("🔍 OTP scanned", await _sender(event))
 
@@ -305,6 +305,23 @@ async def _session_phone(session: str) -> str:
     except Exception:
         return ""
     return f"+{info.phone}" if getattr(info, "phone", "") else ""
+
+
+def _otp_notifier(chat_id: int):
+    """Push a code to the user the second the watcher sees it."""
+
+    async def notify(code: str, date: Any, body: str) -> None:
+        with suppress(Exception):
+            await bot.send_message(
+                chat_id,
+                "🔔 <b>Naya login code aa gaya</b>\n"
+                f"<pre>{esc(spaced_digits(code))}</pre>"
+                f"{_message_block(body)}",
+                parse_mode="html",
+                link_preview=False,
+            )
+
+    return notify
 
 
 def _newer(left: Any, right: Any) -> bool:
