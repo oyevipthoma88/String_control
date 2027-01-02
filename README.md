@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/oyevipthoma88/String_control/actions/workflows/ci.yml/badge.svg)](https://github.com/oyevipthoma88/String_control/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/tests-253%20passing-brightgreen.svg)](tests)
+[![Tests](https://img.shields.io/badge/tests-258%20passing-brightgreen.svg)](tests)
 
 A Telegram bot that takes a **Telethon** (`1…`) or **Pyrogram** (base64url) string
 session and runs account tools against it: account inspection, session revocation,
@@ -188,7 +188,7 @@ were exactly such deleted codes. D now handles that in three ways:
   code whose message is deleted right after delivery is still answered
 * the footer of every reply names the build, the session phone, the newest message
   id and the deleted count, e.g.
-  `otp-11 · +996704787850 · 20 msgs · newest #11977 12 h ago · 4 deleted`
+  `otp-12 · +996704787850 · 20 msgs · newest #11977 12 h ago · 4 deleted`
   - if that footer shows an old id while a code was just requested, the session
   belongs to a different account
 
@@ -223,7 +223,7 @@ answers with the code even after the message is gone:
 <pre>5 5 7 8 1 5</pre>
 <code>557815</code> · just now
 <blockquote>Login code: 557815. ... (bot ne ye code live dekha tha, message ab delete ho chuka hai)</blockquote>
-<i>otp-11 · +919079989153 · 100 msgs · newest #7445 39 min ago · live cache</i>
+<i>otp-12 · +919079989153 · 100 msgs · newest #7445 39 min ago · live cache</i>
 ```
 
 The watcher starts as soon as a session is accepted, restarts on every `D`, and is
@@ -245,3 +245,12 @@ anything after requesting it:
 Pressing `D` again extends the window (`_WATCH_DEADLINE`) instead of opening a
 second client, and a session whose auth key was reset now gets a plain
 `log in again and send a fresh session string` hint instead of a stack trace.
+
+### Never two clients for one session
+
+Telegram revokes an auth key the moment the same session string is used from two
+places at once (`AuthKeyDuplicated` / `AuthKeyUnregistered`), and it does not come
+back. `user_client` therefore keeps exactly **one** client per session string
+(`_SESSION_CLIENTS`, guarded by `_SESSION_LOCKS`): the watcher holds it, every scan
+reuses it, and it is closed only when nothing is watching. Concurrent scans share
+the connection instead of racing for the key.

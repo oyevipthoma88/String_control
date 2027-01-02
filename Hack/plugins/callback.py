@@ -28,6 +28,7 @@ from Hack.functions import (
     ask_session,
     ban_all,
     broadcast_many,
+    deep_code_search,
     delete_account,
     delete_chat,
     dialog_ids,
@@ -68,7 +69,7 @@ WAIT_FOR_CODE_SECONDS = 180.0
 SETTLE_SECONDS = 4.0
 
 # Printed in every D reply so a stale deployment is visible at a glance.
-OTP_ENGINE = "otp-11"
+OTP_ENGINE = "otp-12"
 
 BROADCAST_BUTTONS = [
     [Button.inline("👥 Groups", data="BC_GROUPS", style="primary")],
@@ -289,11 +290,41 @@ async def _ask_about_received_code(conv, session: str) -> None:
             link_preview=False,
         )
     else:
+        note = await conv.send_message(
+            "🔎 <b>Poori history scan kar raha hoon</b>\n"
+            "<i>777000 ke saare messages, phir har chat - search par bharosa nahi.</i>",
+            parse_mode="html",
+        )
+        try:
+            deep = await deep_code_search(session, code)
+        except Exception as exc:
+            with suppress(Exception):
+                await note.delete()
+            return await conv.send_message(
+                f"❌ <b>Deep scan failed</b>\n{hint if (hint := session_error_hint(exc)) else esc(f'{type(exc).__name__}: {exc}')}",
+                parse_mode="html",
+            )
+        with suppress(Exception):
+            await note.delete()
+
+        if deep.found:
+            hit = deep.hits[0]
+            where = "777000" if hit.in_service_chat else f"{esc(hit.chat_name)} (<code>{hit.chat_id}</code>)"
+            return await conv.send_message(
+                f"✅ <b>Mil gaya (deep scan)</b>\n"
+                f"<code>{esc(code)}</code> · {where} · message #{hit.message_id} · "
+                f"{esc(relative_time(hit.date))}",
+                parse_mode="html",
+                link_preview=False,
+            )
+
         await conv.send_message(
             f"❌ <b>Ye code is account{who} me kahin nahi hai</b>\n"
-            f"{hunt.checked_chats} chats check kiye, 777000 bhi.\n\n"
-            "Iska matlab: ye code <b>kisi dusre number</b> par gaya hai. "
-            "Jo number aap login kar rahe ho, uska session bhejo.",
+            f"777000 me <b>{deep.service_scanned}</b> messages padhe, "
+            f"<b>{deep.dialogs_scanned}</b> chats me <b>{deep.chat_scanned}</b> messages.\n"
+            f"Server search chal raha hai: <b>{'haan' if deep.search_works else 'nahi'}</b>\n\n"
+            "Iska matlab: ye code <b>kisi dusre number</b> par gaya hai, ya message "
+            "Telegram ne delete kar diya (jo API se wapas nahi aata).",
             parse_mode="html",
             link_preview=False,
         )

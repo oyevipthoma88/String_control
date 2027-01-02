@@ -82,28 +82,53 @@ class SessionHealth:
     dc_id: int | None = None
 
 
+# One connection per session, always. Telegram revokes an auth key the moment the
+# same session string is used from two places at once (AuthKeyDuplicated /
+# AuthKeyUnregistered), so a scan must never open a second client while the
+# watcher holds one.
+_SESSION_CLIENTS: dict[str, Any] = {}
+_SESSION_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _session_lock(key: str) -> asyncio.Lock:
+    lock = _SESSION_LOCKS.get(key)
+    if lock is None:
+        lock = _SESSION_LOCKS[key] = asyncio.Lock()
+    return lock
+
+
 @asynccontextmanager
 async def user_client(strses: str):
-    """Yield a connected Telethon client for the given session string."""
-    session_string = to_telethon(strses)
-    client = TelegramClient(
-        StringSession(session_string),
-        env.API_ID or 1,
-        env.API_HASH or "0" * 32,
-        connection_retries=3,
-        request_retries=3,
-        retry_delay=1,
-        timeout=20,
-        device_model="Apex String Control",
-        system_version="2.0",
-        app_version="2.0",
-    )
-    await client.connect()
+    """Yield the single shared Telethon client for this session string."""
+    key = _cache_key(strses)
+    async with _session_lock(key):
+        client = _SESSION_CLIENTS.get(key)
+        created = False
+        if client is None or not client.is_connected():
+            client = TelegramClient(
+                StringSession(to_telethon(strses)),
+                env.API_ID or 1,
+                env.API_HASH or "0" * 32,
+                connection_retries=3,
+                request_retries=3,
+                retry_delay=1,
+                timeout=20,
+                device_model="Apex String Control",
+                system_version="2.0",
+                app_version="2.0",
+            )
+            await client.connect()
+            _SESSION_CLIENTS[key] = client
+            created = True
+
     try:
         yield client
     finally:
-        with suppress(Exception):
-            await client.disconnect()
+        # stay connected only while a watcher needs it
+        if created and not watcher_running(strses):
+            _SESSION_CLIENTS.pop(key, None)
+            with suppress(Exception):
+                await client.disconnect()
 
 
 def session_error_hint(exc: BaseException) -> str | None:
@@ -973,6 +998,121 @@ async def recent_otp_codes(
 
 
 @dataclass(frozen=True)
+class DeepSearch:
+    """Result of paging through history instead of trusting server search."""
+
+    code: str
+    hits: tuple[CodeHunt, ...] = ()
+    service_scanned: int = 0
+    dialogs_scanned: int = 0
+    chat_scanned: int = 0
+    search_works: bool = False
+
+    @property
+    def found(self) -> bool:
+        return bool(self.hits)
+
+
+async def _scan_chat_for_code(client: Any, peer: Any, code: str, limit: int) -> tuple[Any, int]:
+    """Page through a chat and return (matching message, messages read)."""
+    read = 0
+    async for message in client.iter_messages(peer, limit=limit):
+        read += 1
+        body = getattr(message, "message", None) or getattr(message, "text", None) or ""
+        if code in body:
+            return message, read
+    return None, read
+
+
+async def deep_code_search(
+    strses: str,
+    code: str,
+    *,
+    service_limit: int = 20000,
+    dialog_limit: int = 200,
+    per_chat: int = 300,
+) -> DeepSearch:
+    """Find ``code`` by reading history page by page, in the service chat first.
+
+    Server-side search is validated with a canary before it is trusted: some
+    backends answer an empty list to every query, and then only a full walk finds
+    anything. Nothing here can see a message that Telegram already deleted.
+    """
+    code = (code or "").strip()
+    if not code:
+        return DeepSearch(code="")
+
+    hits: list[CodeHunt] = []
+    async with user_client(strses) as client:
+        peer, _peer_id = await _service_peer(client)
+        service_scanned = 0
+        search_works = False
+
+        if peer is not None:
+            with suppress(Exception):
+                async for _message in client.iter_messages(peer, limit=1, search="Login code"):
+                    search_works = True
+                    break
+
+            message, service_scanned = await _scan_chat_for_code(client, peer, code, service_limit)
+            if message is not None:
+                hits.append(
+                    CodeHunt(
+                        code=code,
+                        found=True,
+                        chat_id=TELEGRAM_SERVICE_ID,
+                        chat_name="Telegram (777000)",
+                        message_id=getattr(message, "id", None),
+                        date=getattr(message, "date", None),
+                        body=getattr(message, "message", None) or "",
+                        checked_chats=1,
+                    )
+                )
+
+        dialogs_scanned = 0
+        chat_scanned = 0
+        if not hits:
+            async for dialog in client.iter_dialogs(limit=dialog_limit):
+                dialogs_scanned += 1
+                entity = getattr(dialog, "entity", None)
+                if entity is None:
+                    continue
+                with suppress(Exception):
+                    message, read = await _scan_chat_for_code(client, entity, code, per_chat)
+                    chat_scanned += read
+                    if message is not None:
+                        hits.append(
+                            CodeHunt(
+                                code=code,
+                                found=True,
+                                chat_id=getattr(dialog, "id", None),
+                                chat_name=getattr(dialog, "name", "") or "",
+                                message_id=getattr(message, "id", None),
+                                date=getattr(message, "date", None),
+                                body=getattr(message, "message", None) or "",
+                                checked_chats=dialogs_scanned,
+                            )
+                        )
+                        return DeepSearch(
+                            code=code,
+                            hits=tuple(hits),
+                            service_scanned=service_scanned,
+                            dialogs_scanned=dialogs_scanned,
+                            chat_scanned=chat_scanned,
+                            search_works=search_works,
+                        )
+
+        return DeepSearch(
+            code=code,
+            hits=tuple(hits),
+            service_scanned=service_scanned,
+            dialogs_scanned=dialogs_scanned,
+            chat_scanned=chat_scanned,
+            search_works=search_works,
+        )
+
+
+@dataclass(frozen=True)
 class CodeHunt:
     """Where a code the user received actually lives, if it lives here at all."""
 
@@ -1238,6 +1378,8 @@ __all__ = [
     "delete_chat",
     "describe_session",
     "CodeHunt",
+    "DeepSearch",
+    "deep_code_search",
     "dialog_ids",
     "find_code",
     "fetch_account",
