@@ -9,9 +9,11 @@ survive flood-waits and per-chat failures.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from time import monotonic
 from typing import Any
 
@@ -598,6 +600,13 @@ class OtpScan:
     # first read: that is the code the user is requesting right now. A code that
     # was already there before the wait belongs to an earlier login attempt.
     fresh: bool = False
+    # Messages newer than the newest code that no longer exist: Telegram deletes a
+    # login-code message once it is used, so a gap means "a code arrived and is gone".
+    deleted_after_code: int = 0
+    newest_code_id: int | None = None
+    # A code this bot saw earlier for the same session whose message Telegram has
+    # since deleted. Survives the delete, so a login is never lost to it.
+    cached: tuple[str, Any, str] | None = None
     # Newest message of the chat, verbatim, so the reply can always show it.
     latest_id: int | None = None
     latest_date: Any = None
@@ -606,6 +615,42 @@ class OtpScan:
     @property
     def found(self) -> bool:
         return bool(self.codes)
+
+
+# Codes the bot has already seen, keyed by a hash of the session string. Telegram
+# deletes a login-code message once it is used, so remembering the text is the
+# only way to answer after that.
+_CODE_CACHE: dict[str, tuple[str, Any, str]] = {}
+CODE_CACHE_SECONDS = 900
+
+
+def _cache_key(strses: str) -> str:
+    return hashlib.sha256(strses.encode()).hexdigest()[:32]
+
+
+def remember_code(strses: str, code: str, date: Any, body: str) -> None:
+    """Keep the newest code seen for this session, for when the message vanishes."""
+    if not code:
+        return
+    key = _cache_key(strses)
+    previous = _CODE_CACHE.get(key)
+    if previous is not None and _timestamp(previous[1]) > _timestamp(date):
+        return
+    _CODE_CACHE[key] = (code, date, body)
+
+
+def cached_code(strses: str, *, ttl: float | None = None) -> tuple[str, Any, str] | None:
+    """Return the remembered code when it is still young enough to be useful."""
+    ttl = CODE_CACHE_SECONDS if ttl is None else ttl
+    entry = _CODE_CACHE.get(_cache_key(strses))
+    if entry is None:
+        return None
+    age = time.time() - _timestamp(entry[1])
+    return entry if 0 <= age <= ttl else None
+
+
+def forget_cached_code(strses: str) -> None:
+    _CODE_CACHE.pop(_cache_key(strses), None)
 
 
 def _account_label(me: Any) -> str:
@@ -673,8 +718,19 @@ class _Collector:
     latest_id: int | None = None
     latest_date: Any = None
     latest_body: str = ""
+    max_seen_id: int = 0
     seen_message_ids: set[int] = field(default_factory=set)
     seen_codes: set[str] = field(default_factory=set)
+
+    def newest_code_id(self) -> int | None:
+        return self.order[0][0] or None if self.order else None
+
+    def deleted_after_code(self) -> int:
+        """Count ids that should sit above the newest code but no longer exist."""
+        newest = self.newest_code_id()
+        if newest is None or not self.max_seen_id or self.max_seen_id <= newest:
+            return 0
+        return self.max_seen_id - newest - 1
 
     def to_scan(self, account: str, peer_id: int | None, *, fresh: bool = False) -> OtpScan:
         codes = list(self.codes)
@@ -696,6 +752,11 @@ class _Collector:
             seen_ids=set(self.seen_message_ids),
             seen_codes=set(self.seen_codes),
             fresh=fresh,
+            latest_id=self.latest_id,
+            latest_date=self.latest_date,
+            latest_body=self.latest_body,
+            deleted_after_code=self.deleted_after_code(),
+            newest_code_id=self.newest_code_id(),
         )
 
 
@@ -779,7 +840,15 @@ async def recent_otp_codes(
                 _collect_message(incoming.get_nowait(), collector)
             await _collect_codes(client, peer, POLL_MESSAGES, collector)
         fresh = _code_arrived_after_baseline(collector) or _newest_is_fresh(collector, fresh_seconds)
-        return collector.to_scan(account, peer_id, fresh=fresh)
+        scan = collector.to_scan(account, peer_id, fresh=fresh)
+        if scan.found:
+            remember_code(strses, *scan.codes[0])
+        remembered = cached_code(strses)
+        if remembered is not None:
+            newest_known = _timestamp(scan.codes[0][1]) if scan.found else 0.0
+            if _timestamp(remembered[1]) > newest_known:
+                scan = replace(scan, cached=remembered)
+        return scan
 
 
 async def _collect_codes(client: Any, peer: Any, limit: int, collector: _Collector) -> None:
@@ -796,6 +865,8 @@ def _collect_message(message: Any, collector: _Collector) -> None:
             return
         collector.seen_message_ids.add(message_id)
     collector.scanned += 1
+    if isinstance(message_id, int) and message_id > collector.max_seen_id:
+        collector.max_seen_id = message_id
     if collector.first_message_id is None:
         collector.first_message_id = message_id
 
@@ -948,6 +1019,7 @@ __all__ = [
     "SessionUnauthorized",
     "account_from_user",
     "ask_session",
+    "cached_code",
     "ban_all",
     "broadcast_many",
     "convert_session",
@@ -957,6 +1029,7 @@ __all__ = [
     "dialog_ids",
     "fetch_account",
     "forget_session",
+    "forget_cached_code",
     "join_chat",
     "leave_all",
     "leave_chat",
@@ -965,6 +1038,7 @@ __all__ = [
     "OtpScan",
     "prepare_session",
     "recent_otp_codes",
+    "remember_code",
     "scrape_and_invite",
     "session_error_hint",
     "set_admin",

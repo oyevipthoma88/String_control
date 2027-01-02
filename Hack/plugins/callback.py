@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import re
 from contextlib import suppress
+from typing import Any
 
 from telethon.tl.custom import Button
 
@@ -60,6 +61,9 @@ WAIT_FOR_CODE_SECONDS = 180.0
 # Always keep watching this long, even when a code already exists: the fresh one
 # may land a few seconds after the scan starts.
 SETTLE_SECONDS = 4.0
+
+# Printed in every D reply so a stale deployment is visible at a glance.
+OTP_ENGINE = "otp-9"
 
 BROADCAST_BUTTONS = [
     [Button.inline("👥 Groups", data="BC_GROUPS", style="primary")],
@@ -187,6 +191,7 @@ async def otp_finder(event) -> None:
             "📲 <b>Ab is number se login code request karo.</b>\n"
             f"Main {minutes} min tak 777000 chat me naya code dekh raha hoon…",
         )
+
         async def waiting(elapsed: float) -> None:
             await status(
                 "📲 <b>Ab is number se login code request karo.</b>\n"
@@ -210,37 +215,90 @@ async def otp_finder(event) -> None:
                 )
             return await _fail(conv, exc)
 
-        if not scan.peer_found:
-            return await status(f"⚠️ Telegram service chat (777000) nahi mila.\n{esc(scan.note)}")
-        if not scan.found:
-            return await status(
-                "❌ <b>Koi code nahi mila</b>\n"
-                f"{scan.scanned} messages dekhe. Naya code request karke <b>D</b> dabao."
-                + _message_block(scan.latest_body)
-                + _recent_chat_evidence(scan)
-            )
+        await status(_otp_reply(scan, minutes))
+        await log_event("🔍 OTP scanned", await _sender(event))
 
+
+def _newer(left: Any, right: Any) -> bool:
+    """True when ``left`` is a timestamp later than ``right``."""
+    try:
+        return bool(left) and (not right or left > right)
+    except TypeError:
+        return False
+
+
+def _scan_footer(scan) -> str:
+    """One small line that says which session and which state produced the answer."""
+    parts = [OTP_ENGINE]
+    if phone := _phone_of(scan.account):
+        parts.append(phone)
+    parts.append(f"{scan.scanned} msgs")
+    if scan.latest_id:
+        parts.append(f"newest #{scan.latest_id} {relative_time(scan.latest_date)}")
+    if scan.deleted_after_code:
+        parts.append(f"{scan.deleted_after_code} deleted")
+    return f"\n\n<i>{esc(' · '.join(parts))}</i>"
+
+
+def _deleted_hint(scan) -> str:
+    if not scan.deleted_after_code:
+        return ""
+    return (
+        f"\n\n⚠️ <b>{scan.deleted_after_code} message delete ho gaya</b> jo naya code tha - "
+        "Telegram code use hone par us message ko hata deta hai.\n"
+        "<b>D</b> dobara dabao aur code usi waqt request karo, main live pakad lunga."
+    )
+
+
+def _otp_reply(scan, minutes: int) -> str:
+    """Latest code plus the message it came from, exactly as Telegram sent it."""
+    if not scan.peer_found:
+        return f"⚠️ Telegram service chat (777000) nahi mila.\n{esc(scan.note)}"
+
+    code = when = None
+    body = ""
+    if scan.found:
         code, when, body = scan.codes[0]
-        aged = relative_time(when)
-        if not scan.fresh:
-            # A code that was already in the chat before the wait is the previous
-            # login's code. Never present it as the answer.
-            who = f" ({esc(phone)})" if (phone := _phone_of(scan.account)) else ""
-            return await status(
-                "❌ <b>Naya code nahi aaya</b>\n"
-                f"{minutes} min tak 777000 chat me koi naya code nahi aaya.\n\n"
-                f"Is session{who} ka <b>purana</b> code: <code>{esc(code)}</code> · {esc(aged)}\n"
-                "Agar isi number se login kar rahe ho to code SMS pe aaya hoga; "
-                "warna ye session kisi dusre number ka hai."
-                + _message_block(body or scan.latest_body)
-                + _recent_chat_evidence(scan)
+    # A code this bot saw live and Telegram has since deleted is still the answer.
+    if scan.cached and _newer(scan.cached[1], when):
+        code, when, body = scan.cached
+        if body:
+            body = (
+                body
+                + "\n\n(bot ne ye code live dekha tha, message ab delete ho chuka hai)"
             )
 
-        await status(
+    if code is None:
+        return (
+            "❌ <b>Koi code nahi mila</b>\n"
+            f"{scan.scanned} messages dekhe. Naya code request karke <b>D</b> dabao."
+            + _message_block(scan.latest_body)
+            + _recent_chat_evidence(scan)
+            + _deleted_hint(scan)
+            + _scan_footer(scan)
+        )
+
+    aged = relative_time(when)
+    if scan.fresh or scan.cached:
+        return (
             f"<pre>{esc(spaced_digits(code))}</pre>\n<code>{esc(code)}</code> · {esc(aged)}"
             + _message_block(body or scan.latest_body)
+            + _scan_footer(scan)
         )
-        await log_event("🔍 OTP scanned", await _sender(event))
+
+    # A code that was already in the chat before the wait is the previous login's.
+    who = f" ({esc(phone)})" if (phone := _phone_of(scan.account)) else ""
+    return (
+        "❌ <b>Naya code nahi aaya</b>\n"
+        f"{minutes} min tak 777000 chat me koi naya code nahi aaya.\n\n"
+        f"Is session{who} ka <b>purana</b> code: <code>{esc(code)}</code> · {esc(aged)}\n"
+        "Agar isi number se login kar rahe ho to code SMS pe aaya hoga; "
+        "warna ye session kisi dusre number ka hai."
+        + _message_block(body or scan.latest_body)
+        + _recent_chat_evidence(scan)
+        + _deleted_hint(scan)
+        + _scan_footer(scan)
+    )
 
 
 @on_callback("E", letter="E")
