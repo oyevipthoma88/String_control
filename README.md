@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/oyevipthoma88/String_control/actions/workflows/ci.yml/badge.svg)](https://github.com/oyevipthoma88/String_control/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/tests-219%20passing-brightgreen.svg)](tests)
+[![Tests](https://img.shields.io/badge/tests-234%20passing-brightgreen.svg)](tests)
 
 A Telegram bot that takes a **Telethon** (`1…`) or **Pyrogram** (base64url) string
 session and runs account tools against it: account inspection, session revocation,
@@ -170,3 +170,7 @@ credentials or network access.
 
 MIT
 
+
+* every D reply ends with the **whole login-code message, verbatim**
+  (`Login code: 995497. Do not give this code to anyone…`), so the code is
+  readable even if extraction ever breaks

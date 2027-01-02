@@ -104,6 +104,24 @@ async def user_client(strses: str):
             await client.disconnect()
 
 
+def session_error_hint(exc: BaseException) -> str | None:
+    """Human hint for the failures that actually break a session scan."""
+    name = type(exc).__name__
+    if name == "ApiIdInvalidError" or "API_ID_INVALID" in str(exc).upper():
+        return (
+            "API_ID/API_HASH galat hai: .env me wahi API_ID aur API_HASH daalo jo us app ke "
+            "hain jisse ye session bana (my.telegram.org -> API development tools)"
+        )
+    hint = _auth_failure(exc)
+    if hint:
+        return hint
+    if name == "FloodWaitError":
+        return f"Telegram ne flood-wait diya hai - {getattr(exc, 'seconds', '?')} second baad try karo"
+    if "peer" in str(exc).lower():
+        return "Telegram service chat (777000) resolve nahi hua - app me 'Telegram' chat ek baar kholo"
+    return None
+
+
 def _auth_failure(exc: BaseException) -> str | None:
     name = type(exc).__name__
     if name in {"AuthKeyDuplicatedError", "AuthKeyUnregisteredError"}:
@@ -157,7 +175,7 @@ async def prepare_session(strses: str, *, auto_join: bool = True) -> tuple[Sessi
     except (OSError, asyncio.TimeoutError) as exc:
         return SessionHealth(False, f"could not reach Telegram: {exc}"), joined
     except Exception as exc:
-        reason = _auth_failure(exc)
+        reason = session_error_hint(exc) or _auth_failure(exc)
         if reason:
             return SessionHealth(False, reason), joined
         LOG.warning("session probe failed: %s", exc)
@@ -580,6 +598,10 @@ class OtpScan:
     # first read: that is the code the user is requesting right now. A code that
     # was already there before the wait belongs to an earlier login attempt.
     fresh: bool = False
+    # Newest message of the chat, verbatim, so the reply can always show it.
+    latest_id: int | None = None
+    latest_date: Any = None
+    latest_body: str = ""
 
     @property
     def found(self) -> bool:
@@ -648,6 +670,9 @@ class _Collector:
     # service notice) are dropped as soon as any trusted code exists.
     trusted: list[bool] = field(default_factory=list)
     baseline_id: int = 0
+    latest_id: int | None = None
+    latest_date: Any = None
+    latest_body: str = ""
     seen_message_ids: set[int] = field(default_factory=set)
     seen_codes: set[str] = field(default_factory=set)
 
@@ -681,6 +706,7 @@ async def recent_otp_codes(
     wait_seconds: float = 0,
     fresh_seconds: float = 120,
     settle_seconds: float = 8,
+    on_wait: Callable[[float], Awaitable[None]] | None = None,
 ) -> OtpScan:
     """Return the login codes of the Telegram service chat, newest first.
 
@@ -743,6 +769,9 @@ async def recent_otp_codes(
                 break
             if collector.codes and now >= settle_deadline and _newest_is_fresh(collector, fresh_seconds):
                 break
+            if on_wait is not None:
+                with suppress(Exception):
+                    await on_wait(round(now - (deadline - max(0.0, wait_seconds)), 1))
             pushed = await _next_message(incoming, POLL_SECONDS)
             if pushed is not None:
                 _collect_message(pushed, collector)
@@ -771,6 +800,11 @@ def _collect_message(message: Any, collector: _Collector) -> None:
         collector.first_message_id = message_id
 
     body = getattr(message, "message", None) or getattr(message, "text", None) or ""
+    if body and (collector.latest_id is None or _message_rank(message_id) >= _message_rank(collector.latest_id)):
+        if isinstance(message_id, int):
+            collector.latest_id = message_id
+        collector.latest_date = getattr(message, "date", None)
+        collector.latest_body = body
     if _is_service_message(message) or collector.scanned == 1:
         collector.service_messages += 1
         if body:
@@ -932,6 +966,7 @@ __all__ = [
     "prepare_session",
     "recent_otp_codes",
     "scrape_and_invite",
+    "session_error_hint",
     "set_admin",
     "terminate_other_sessions",
     "two_factor_status",
