@@ -54,7 +54,7 @@ LOG = logging.getLogger(__name__)
 # A login code older than this is almost certainly not the one the user wants.
 FRESH_CODE_SECONDS = 120
 # How long to wait for a code that is still in flight when D is pressed.
-WAIT_FOR_CODE_SECONDS = 20.0
+WAIT_FOR_CODE_SECONDS = 45.0
 # Always poll this long, even when a code already exists: the fresh one may land
 # a few seconds after the scan starts.
 SETTLE_SECONDS = 8.0
@@ -162,6 +162,14 @@ def _phone_of(account: str) -> str:
     return match.group(0) if match else ""
 
 
+def _recent_chat_evidence(scan) -> str:
+    """Show what the 777000 chat actually contains, digits masked."""
+    if not scan.samples:
+        return ""
+    lines = "\n".join(f"• <code>{esc(sample)}</code>" for sample in scan.samples[:3])
+    return f"\n\n<b>777000 chat ke newest messages:</b>\n{lines}"
+
+
 @on_callback("D", letter="D")
 async def otp_finder(event) -> None:
     async with bot.conversation(event.chat_id) as conv:
@@ -185,6 +193,7 @@ async def otp_finder(event) -> None:
             return await status(
                 "❌ <b>Koi code nahi mila</b>\n"
                 f"{scan.scanned} messages dekhe. Naya code request karke <b>D</b> dabao."
+                + _recent_chat_evidence(scan)
             )
 
         code, when, _body = scan.codes[0]
@@ -197,6 +206,7 @@ async def otp_finder(event) -> None:
                 f"\n⚠️ Is account{who} me koi naya code nahi aaya "
                 f"(newest {esc(aged)}).\n"
                 "Jo number code receive kar raha hai, uska session do."
+                + _recent_chat_evidence(scan)
             )
         await status(text)
         await log_event("🔍 OTP scanned", await _sender(event))

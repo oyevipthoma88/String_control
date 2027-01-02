@@ -63,10 +63,15 @@ class ServiceClient:
             return SimpleNamespace(id=channel_id)
         raise ValueError(f"cannot resolve {entity!r}")
 
-    def iter_dialogs(self, limit=None):
+    def iter_dialogs(self, limit=None, folder=None):
+        self.dialog_folders = getattr(self, "dialog_folders", []) + [folder]
+        archived = getattr(self, "archived_dialog", False)
+        # Telegram keeps archived chats in a separate list: the default call
+        # (folder=None) and folder=0 never return them.
+        visible = folder == 1 if archived else folder in (None, 0)
         dialogs = (
             [SimpleNamespace(id=func.TELEGRAM_SERVICE_ID, entity=SimpleNamespace(id=777000))]
-            if self.dialog_fallback
+            if self.dialog_fallback and visible
             else []
         )
 
@@ -407,6 +412,42 @@ def _press_d(monkeypatch, conv):
 
     monkeypatch.setattr(callback_plugin.bot, "conversation", conversation)
     return callback_plugin
+
+
+async def test_service_chat_is_found_when_it_is_archived(scan_env):
+    client = ServiceClient(
+        [message("Login code: 513425", minutes_ago=1)],
+        resolve=False,
+        id_resolve=False,
+        dialog_fallback=True,
+    )
+    client.archived_dialog = True
+    use_client(scan_env, client)
+
+    scan = await func.recent_otp_codes(telethon_session())
+
+    assert scan.peer_found is True
+    assert 1 in client.dialog_folders
+    assert [code for code, _d, _r in scan.codes] == ["513425"]
+
+
+async def test_pressing_d_shows_the_chat_contents_when_no_new_code_arrived(scan_env, monkeypatch):
+    client = ServiceClient(
+        [
+            message("New device login. Session id 918273", minutes_ago=0, message_id=900),
+            message("Login code: 293181", minutes_ago=55, message_id=850),
+        ]
+    )
+    use_client(scan_env, client)
+    conv = FakeConv()
+    plugin = _press_d(monkeypatch, conv)
+
+    await plugin.otp_finder(FakeEvent())
+
+    assert "koi naya code nahi aaya" in conv.status.text
+    assert "777000 chat ke newest messages" in conv.status.text
+    assert "918273" not in conv.status.text
+    assert "######" in conv.status.text
 
 
 async def test_pressing_d_shows_only_the_latest_code(scan_env, monkeypatch):

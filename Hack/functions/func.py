@@ -606,10 +606,14 @@ async def _service_peer(client):
     accepted when it really resolves to id 777000. Dialogs first: their entity
     already carries the access hash.
     """
-    with suppress(Exception):
-        async for dialog in client.iter_dialogs(limit=500):
-            if getattr(dialog, "id", None) == TELEGRAM_SERVICE_ID:
-                return dialog.entity, TELEGRAM_SERVICE_ID
+    # The archived folder is a separate dialog list on Telegram's side, so a
+    # user who archived the "Telegram" chat would never be found by the default
+    # call. Search the main list and the archive explicitly.
+    for folder in (None, 0, 1):
+        with suppress(Exception):
+            async for dialog in client.iter_dialogs(limit=500, folder=folder):
+                if getattr(dialog, "id", None) == TELEGRAM_SERVICE_ID:
+                    return dialog.entity, TELEGRAM_SERVICE_ID
 
     with suppress(Exception):
         peer = await client.get_entity(TELEGRAM_SERVICE_ID)
