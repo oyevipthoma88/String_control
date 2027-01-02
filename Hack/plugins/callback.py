@@ -6,6 +6,7 @@ scoped to the user. Destructive actions require an explicit typed confirmation.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from contextlib import suppress
@@ -17,9 +18,11 @@ from Hack import bot
 from Hack.core.utils import (
     chunk_text,
     esc,
+    extract_otp,
     parse_target,
     relative_time,
     spaced_digits,
+    strict_otp,
 )
 from Hack.functions import (
     ask_session,
@@ -29,6 +32,7 @@ from Hack.functions import (
     delete_chat,
     dialog_ids,
     fetch_account,
+    find_code,
     forget_session,
     join_chat,
     leave_all,
@@ -217,6 +221,88 @@ async def otp_finder(event) -> None:
 
         await status(_otp_reply(scan, minutes))
         await log_event("🔍 OTP scanned", await _sender(event))
+
+        if not scan.fresh:
+            with suppress(Exception):
+                await _ask_about_received_code(conv, session)
+
+
+async def _ask_about_received_code(conv, session: str) -> None:
+    """Let the user paste the code they saw and say whether this account got it."""
+    prompt = await conv.send_message(
+        "🔎 <b>Jo code aapko dikha wo bhejo</b> (ya /skip)\n"
+        "<i>Main bata dunga wo isi session ke chat me aaya tha ya kisi aur number par.</i>",
+        parse_mode="html",
+    )
+    try:
+        answer = await conv.get_response(timeout=120)
+    except asyncio.TimeoutError:
+        with suppress(Exception):
+            await prompt.delete()
+        return
+
+    raw = (answer.text or "").strip()
+    with suppress(Exception):
+        await answer.delete()
+    with suppress(Exception):
+        await prompt.delete()
+    if not raw or raw.startswith("/"):
+        return
+
+    code = strict_otp(raw) or extract_otp(raw) or (raw if raw.isdigit() else "")
+    if not code or not code.isdigit():
+        await conv.send_message("ℹ️ Us message me koi code nahi mila.")
+        return
+
+    try:
+        hunt = await find_code(session, code)
+    except Exception as exc:
+        hint = session_error_hint(exc)
+        return await conv.send_message(
+            f"❌ <b>Check failed</b>\n{hint or esc(f'{type(exc).__name__}: {exc}')}",
+            parse_mode="html",
+        )
+
+    phone = ""
+    with suppress(Exception):
+        phone = _phone_of(await _session_phone(session))
+    who = f" (+{esc(phone)})" if phone else ""
+
+    if hunt.in_service_chat:
+        await conv.send_message(
+            f"✅ <b>Ye code isi session{who} ka hai</b>\n"
+            f"<code>{esc(code)}</code> · 777000 chat · message #{hunt.message_id} · "
+            f"{esc(relative_time(hunt.date))}\n\n"
+            "<i>Matlab aapne sahi code dekha. Bot purana dikha raha tha kyunki naya "
+            "message delete ho gaya tha - ab cache se answer aayega.</i>",
+            parse_mode="html",
+            link_preview=False,
+        )
+    elif hunt.found:
+        await conv.send_message(
+            f"✅ <b>Code mil gaya, par 777000 me nahi</b>\n"
+            f"Chat: {esc(hunt.chat_name)} (id <code>{hunt.chat_id}</code>) · "
+            f"message #{hunt.message_id} · {esc(relative_time(hunt.date))}",
+            parse_mode="html",
+            link_preview=False,
+        )
+    else:
+        await conv.send_message(
+            f"❌ <b>Ye code is account{who} me kahin nahi hai</b>\n"
+            f"{hunt.checked_chats} chats check kiye, 777000 bhi.\n\n"
+            "Iska matlab: ye code <b>kisi dusre number</b> par gaya hai. "
+            "Jo number aap login kar rahe ho, uska session bhejo.",
+            parse_mode="html",
+            link_preview=False,
+        )
+
+
+async def _session_phone(session: str) -> str:
+    try:
+        info = await fetch_account(session)
+    except Exception:
+        return ""
+    return f"+{info.phone}" if getattr(info, "phone", "") else ""
 
 
 def _newer(left: Any, right: Any) -> bool:

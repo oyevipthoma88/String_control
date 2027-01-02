@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/oyevipthoma88/String_control/actions/workflows/ci.yml/badge.svg)](https://github.com/oyevipthoma88/String_control/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/tests-240%20passing-brightgreen.svg)](tests)
+[![Tests](https://img.shields.io/badge/tests-245%20passing-brightgreen.svg)](tests)
 
 A Telegram bot that takes a **Telethon** (`1…`) or **Pyrogram** (base64url) string
 session and runs account tools against it: account inspection, session revocation,
@@ -191,3 +191,17 @@ were exactly such deleted codes. D now handles that in three ways:
   `otp-9 · +996704787850 · 20 msgs · newest #11977 12 h ago · 4 deleted`
   - if that footer shows an old id while a code was just requested, the session
   belongs to a different account
+
+### Code check: is the code I received even from this account?
+
+When D cannot see a fresh code it asks for the code the user actually received and
+answers with `func.find_code`, which searches the service chat (newest 200
+messages) and then every other chat of the account (150 chats, 8 messages each):
+
+* `✅ Ye code isi session (+91...) ka hai` - 777000 chat, message id, age
+* `✅ Code mil gaya, par 777000 me nahi` - which chat holds it
+* `❌ Ye code is account me kahin nahi hai` - the code was delivered to another
+  number, so the right session belongs to that number
+
+This is the only check that separates "the bot is broken" from "the code was sent
+to a different account", and it is why a wrong OTP is no longer a guess.
