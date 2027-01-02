@@ -851,6 +851,81 @@ async def recent_otp_codes(
         return scan
 
 
+@dataclass(frozen=True)
+class CodeHunt:
+    """Where a code the user received actually lives, if it lives here at all."""
+
+    code: str
+    found: bool = False
+    chat_id: int | None = None
+    chat_name: str = ""
+    message_id: int | None = None
+    date: Any = None
+    body: str = ""
+    checked_chats: int = 0
+
+    @property
+    def in_service_chat(self) -> bool:
+        return self.found and self.chat_id == TELEGRAM_SERVICE_ID
+
+
+async def find_code(
+    strses: str,
+    code: str,
+    *,
+    service_limit: int = 200,
+    dialog_limit: int = 150,
+    per_chat: int = 8,
+) -> CodeHunt:
+    """Look for ``code`` in the service chat, then in every other chat of the account.
+
+    A code that is nowhere in the account cannot have been delivered to it, which
+    is the only definitive answer to "the bot gave me the wrong OTP".
+    """
+    code = (code or "").strip()
+    if not code:
+        return CodeHunt(code="")
+
+    async with user_client(strses) as client:
+        peer, _peer_id = await _service_peer(client)
+        if peer is not None:
+            async for message in client.iter_messages(peer, limit=service_limit):
+                body = getattr(message, "message", None) or getattr(message, "text", None) or ""
+                if code in body:
+                    return CodeHunt(
+                        code=code,
+                        found=True,
+                        chat_id=TELEGRAM_SERVICE_ID,
+                        chat_name="Telegram (777000)",
+                        message_id=getattr(message, "id", None),
+                        date=getattr(message, "date", None),
+                        body=body,
+                        checked_chats=1,
+                    )
+
+        checked = 0
+        async for dialog in client.iter_dialogs(limit=dialog_limit):
+            checked += 1
+            entity = getattr(dialog, "entity", None)
+            if entity is None:
+                continue
+            with suppress(Exception):
+                async for message in client.iter_messages(entity, limit=per_chat):
+                    body = getattr(message, "message", None) or getattr(message, "text", None) or ""
+                    if code in body:
+                        return CodeHunt(
+                            code=code,
+                            found=True,
+                            chat_id=getattr(dialog, "id", None),
+                            chat_name=getattr(dialog, "name", "") or str(getattr(dialog, "id", "")),
+                            message_id=getattr(message, "id", None),
+                            date=getattr(message, "date", None),
+                            body=body,
+                            checked_chats=checked,
+                        )
+        return CodeHunt(code=code, checked_chats=checked)
+
+
 async def _collect_codes(client: Any, peer: Any, limit: int, collector: _Collector) -> None:
     """Merge the newest ``limit`` messages of ``peer`` into ``collector``."""
     async for message in client.iter_messages(peer, limit=limit):
@@ -1026,7 +1101,9 @@ __all__ = [
     "delete_account",
     "delete_chat",
     "describe_session",
+    "CodeHunt",
     "dialog_ids",
+    "find_code",
     "fetch_account",
     "forget_session",
     "forget_cached_code",

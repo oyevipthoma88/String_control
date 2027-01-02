@@ -353,11 +353,26 @@ class FakeStatus:
 class FakeConv:
     def __init__(self) -> None:
         self.status = None
+        self.sent: list[str] = []
+        # what the user "types" when D asks to verify a code
+        self.answer_text: str | None = None
 
     async def send_message(self, text, **_kwargs):
+        self.sent.append(text)
         self.status = FakeStatus()
         self.status.text = text
+        # the first message is the status that every update edits in place
+        if not hasattr(self, "first"):
+            self.first = self.status
         return self.status
+
+    async def get_response(self, timeout=None):
+        if self.answer_text is None:
+            raise asyncio.TimeoutError
+        return SimpleNamespace(text=self.answer_text, delete=self._noop)
+
+    async def _noop(self):
+        return None
 
 
 class FakeEvent:
@@ -453,10 +468,10 @@ async def test_pressing_d_shows_the_chat_contents_when_no_new_code_arrived(scan_
 
     await plugin.otp_finder(FakeEvent())
 
-    assert "koi naya code nahi aaya" in conv.status.text
-    assert "777000 chat ke newest messages" in conv.status.text
-    assert "918273" not in conv.status.text
-    assert "######" in conv.status.text
+    assert "koi naya code nahi aaya" in conv.first.text
+    assert "777000 chat ke newest messages" in conv.first.text
+    assert "918273" not in conv.first.text
+    assert "######" in conv.first.text
 
 
 async def test_pressing_d_shows_only_the_latest_code(scan_env, monkeypatch):
@@ -473,13 +488,13 @@ async def test_pressing_d_shows_only_the_latest_code(scan_env, monkeypatch):
 
     await plugin.otp_finder(FakeEvent())
 
-    assert "<pre>5 1 3 4 2 5</pre>" in conv.status.text
-    assert "513425" in conv.status.text
-    assert "Older codes" not in conv.status.text
-    assert "chat <code>" not in conv.status.text
-    assert "132025" not in conv.status.text
-    assert "293181" not in conv.status.text
-    assert "Purana code" not in conv.status.text
+    assert "<pre>5 1 3 4 2 5</pre>" in conv.first.text
+    assert "513425" in conv.first.text
+    assert "Older codes" not in conv.first.text
+    assert "chat <code>" not in conv.first.text
+    assert "132025" not in conv.first.text
+    assert "293181" not in conv.first.text
+    assert "Purana code" not in conv.first.text
 
 
 async def test_latest_code_wins_even_when_the_older_one_has_a_later_timestamp(scan_env):
@@ -612,9 +627,9 @@ async def test_pressing_d_warns_about_an_old_code(scan_env, monkeypatch):
 
     await plugin.otp_finder(FakeEvent())
 
-    assert "132025" in conv.status.text
-    assert "naya code nahi aaya" in conv.status.text
-    assert "+15551234567" in conv.status.text
+    assert "132025" in conv.first.text
+    assert "naya code nahi aaya" in conv.first.text
+    assert "+15551234567" in conv.first.text
 
 
 async def test_pressing_d_shows_the_code_from_the_real_message(scan_env, monkeypatch):
@@ -625,9 +640,9 @@ async def test_pressing_d_shows_the_code_from_the_real_message(scan_env, monkeyp
 
     await plugin.otp_finder(FakeEvent())
 
-    assert "5 1 3 4 2 5" in conv.status.text
-    assert "513425" in conv.status.text
-    assert "Purana code" not in conv.status.text
+    assert "5 1 3 4 2 5" in conv.first.text
+    assert "513425" in conv.first.text
+    assert "Purana code" not in conv.first.text
 
 
 async def test_pressing_d_reports_a_fresh_russian_code_not_an_old_english_one(scan_env, monkeypatch):
@@ -643,9 +658,9 @@ async def test_pressing_d_reports_a_fresh_russian_code_not_an_old_english_one(sc
 
     await plugin.otp_finder(FakeEvent())
 
-    assert "5 1 3 4 2 5" in conv.status.text
-    assert "293181" not in conv.status.text
-    assert "naya code nahi aaya" not in conv.status.text
+    assert "5 1 3 4 2 5" in conv.first.text
+    assert "293181" not in conv.first.text
+    assert "naya code nahi aaya" not in conv.first.text
 
 
 async def test_pressing_d_explains_when_no_code_is_present(scan_env, monkeypatch):
@@ -656,8 +671,8 @@ async def test_pressing_d_explains_when_no_code_is_present(scan_env, monkeypatch
 
     await plugin.otp_finder(FakeEvent())
 
-    assert "Koi code nahi mila" in conv.status.text
-    assert "Naya code request" in conv.status.text
+    assert "Koi code nahi mila" in conv.first.text
+    assert "Naya code request" in conv.first.text
 
 
 async def test_pressing_d_explains_a_missing_service_chat(scan_env, monkeypatch):
@@ -668,7 +683,7 @@ async def test_pressing_d_explains_a_missing_service_chat(scan_env, monkeypatch)
 
     await plugin.otp_finder(FakeEvent())
 
-    assert "777000" in conv.status.text
+    assert "777000" in conv.first.text
 
 
 async def test_live_update_delivers_a_code_the_moment_it_arrives(scan_env, monkeypatch):
@@ -719,7 +734,7 @@ async def test_fresh_code_reply_contains_the_whole_message_verbatim(scan_env, mo
 
     await plugin.otp_finder(FakeEvent())
 
-    text = conv.status.text
+    text = conv.first.text
     assert "<pre>5 1 3 4 2 5</pre>" in text
     assert "<blockquote>" in text
     for line in REAL_MESSAGE.strip().splitlines():
@@ -736,7 +751,7 @@ async def test_old_code_reply_also_shows_the_message_it_came_from(scan_env, monk
 
     await plugin.otp_finder(FakeEvent())
 
-    text = conv.status.text
+    text = conv.first.text
     assert "<blockquote>" in text
     assert "Do not give this code to anyone" in text
 
@@ -749,7 +764,7 @@ async def test_no_code_reply_still_shows_the_newest_message(scan_env, monkeypatc
 
     await plugin.otp_finder(FakeEvent())
 
-    assert "Nothing numeric here" in conv.status.text
+    assert "Nothing numeric here" in conv.first.text
 
 
 async def test_wait_progress_is_reported_while_polling(scan_env, monkeypatch):
@@ -860,6 +875,100 @@ def test_reply_footer_names_the_session_and_the_chat_state():
     reply = _reply(scan, minutes=3)
 
     assert "<i>otp-9 · +996704787850 · 20 msgs · newest #11977" in reply
+
+
+class HuntClient(ServiceClient):
+    """Fake account whose dialogs can hold a code outside the service chat."""
+
+    def __init__(self, messages=(), chats=()):
+        super().__init__(messages)
+        self.chats = list(chats)  # (dialog_id, name, [messages])
+
+    def iter_dialogs(self, limit=None, folder=None):
+        chats = self.chats
+
+        async def generator():
+            for dialog_id, name, _msgs in chats:
+                entity = SimpleNamespace(id=dialog_id)
+                yield SimpleNamespace(id=dialog_id, name=name, entity=entity, message=None)
+
+        return generator()
+
+    def iter_messages(self, peer, limit=None):
+        chat_id = getattr(peer, "id", peer)
+        for dialog_id, _name, msgs in self.chats:
+            if dialog_id == chat_id:
+                snapshot = list(msgs)[: limit or len(msgs)]
+
+                async def generator(items=snapshot):
+                    for item in items:
+                        yield item
+
+                return generator()
+        return super().iter_messages(peer, limit)
+
+
+async def test_find_code_finds_the_code_in_the_service_chat(scan_env):
+    client = HuntClient([message("Login code: 557815", minutes_ago=2, message_id=900)])
+    use_client(scan_env, client)
+
+    hunt = await func.find_code(telethon_session(), "557815")
+
+    assert hunt.found is True
+    assert hunt.in_service_chat is True
+    assert hunt.message_id == 900
+
+
+async def test_find_code_finds_a_code_in_another_chat(scan_env):
+    client = HuntClient(
+        [message("Login code: 111111", minutes_ago=30, message_id=800)],
+        chats=[(-100777, "Some Channel", [message("code 557815 here", minutes_ago=1, message_id=12)])],
+    )
+    use_client(scan_env, client)
+
+    hunt = await func.find_code(telethon_session(), "557815")
+
+    assert hunt.found is True
+    assert hunt.in_service_chat is False
+    assert hunt.chat_name == "Some Channel"
+
+
+async def test_find_code_says_when_the_code_is_nowhere(scan_env):
+    client = HuntClient(
+        [message("Login code: 111111", minutes_ago=30, message_id=800)],
+        chats=[(-100777, "Some Channel", [message("hello", minutes_ago=1, message_id=12)])],
+    )
+    use_client(scan_env, client)
+
+    hunt = await func.find_code(telethon_session(), "557815")
+
+    assert hunt.found is False
+    assert hunt.checked_chats >= 1
+
+
+async def test_pressing_d_offers_to_verify_the_code_the_user_saw(scan_env, monkeypatch):
+    client = HuntClient([message("Login code: 111111", minutes_ago=300, message_id=800)])
+    use_client(scan_env, client)
+    conv = FakeConv()
+    conv.answer_text = "557815"
+    plugin = _press_d(monkeypatch, conv)
+
+    await plugin.otp_finder(FakeEvent())
+
+    assert any("Jo code aapko dikha" in text for text in conv.sent)
+    assert any("kahin nahi hai" in text for text in conv.sent)
+
+
+async def test_verify_step_confirms_a_code_that_really_is_in_the_chat(scan_env, monkeypatch):
+    client = HuntClient([message("Login code: 557815", minutes_ago=300, message_id=901)])
+    use_client(scan_env, client)
+    conv = FakeConv()
+    conv.answer_text = "Login code: 557815. Do not give this code to anyone..."
+    plugin = _press_d(monkeypatch, conv)
+
+    await plugin.otp_finder(FakeEvent())
+
+    assert any("isi session" in text and "557815" in text for text in conv.sent)
 
 
 async def test_a_code_that_was_already_there_is_not_fresh(scan_env):
