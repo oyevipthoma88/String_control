@@ -701,6 +701,66 @@ async def test_live_update_delivers_a_code_the_moment_it_arrives(scan_env, monke
     assert scan.fresh is True
 
 
+async def test_fresh_code_reply_contains_the_whole_message_verbatim(scan_env, monkeypatch):
+    from Hack.core.utils import esc as escape
+
+    client = ServiceClient([fresh_message(REAL_MESSAGE, minutes_ago=0, message_id=900)])
+    use_client(scan_env, client)
+    conv = FakeConv()
+    plugin = _press_d(monkeypatch, conv)
+
+    await plugin.otp_finder(FakeEvent())
+
+    text = conv.status.text
+    assert "<pre>5 1 3 4 2 5</pre>" in text
+    assert "<blockquote>" in text
+    for line in REAL_MESSAGE.strip().splitlines():
+        if line.strip():
+            assert escape(line.strip()) in text
+
+
+async def test_old_code_reply_also_shows_the_message_it_came_from(scan_env, monkeypatch):
+    body = "Login code: 64553. Do not give this code to anyone, even if they say they are from Telegram!"
+    client = ServiceClient([message(body, minutes_ago=90, message_id=700)])
+    use_client(scan_env, client)
+    conv = FakeConv()
+    plugin = _press_d(monkeypatch, conv)
+
+    await plugin.otp_finder(FakeEvent())
+
+    text = conv.status.text
+    assert "<blockquote>" in text
+    assert "Do not give this code to anyone" in text
+
+
+async def test_no_code_reply_still_shows_the_newest_message(scan_env, monkeypatch):
+    client = ServiceClient([message("Nothing numeric here", minutes_ago=1, message_id=42)])
+    use_client(scan_env, client)
+    conv = FakeConv()
+    plugin = _press_d(monkeypatch, conv)
+
+    await plugin.otp_finder(FakeEvent())
+
+    assert "Nothing numeric here" in conv.status.text
+
+
+async def test_wait_progress_is_reported_while_polling(scan_env, monkeypatch):
+    client = ServiceClient([message("Login code: 111111", minutes_ago=600, message_id=10)])
+    use_client(scan_env, client)
+    monkeypatch.setattr(func, "POLL_SECONDS", 0.01)
+    ticks: list[float] = []
+
+    async def on_wait(elapsed: float) -> None:
+        ticks.append(elapsed)
+
+    await func.recent_otp_codes(
+        telethon_session(), wait_seconds=0.2, fresh_seconds=120, settle_seconds=0, on_wait=on_wait
+    )
+
+    assert ticks
+    assert ticks == sorted(ticks)
+
+
 async def test_a_code_that_was_already_there_is_not_fresh(scan_env):
     client = ServiceClient([message("Login code: 132025", minutes_ago=30, message_id=5)])
     use_client(scan_env, client)

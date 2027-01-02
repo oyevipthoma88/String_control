@@ -36,6 +36,7 @@ from Hack.functions import (
     logout_session,
     recent_otp_codes,
     scrape_and_invite,
+    session_error_hint,
     set_admin,
     terminate_other_sessions,
     two_factor_status,
@@ -160,6 +161,12 @@ def _phone_of(account: str) -> str:
     return match.group(0) if match else ""
 
 
+def _message_block(body: str) -> str:
+    """The login-code message exactly as Telegram sent it."""
+    body = (body or "").strip()
+    return f"\n\n<blockquote>{esc(body)}</blockquote>" if body else ""
+
+
 def _recent_chat_evidence(scan) -> str:
     """Show what the 777000 chat actually contains, digits masked."""
     if not scan.samples:
@@ -180,14 +187,27 @@ async def otp_finder(event) -> None:
             "📲 <b>Ab is number se login code request karo.</b>\n"
             f"Main {minutes} min tak 777000 chat me naya code dekh raha hoon…",
         )
+        async def waiting(elapsed: float) -> None:
+            await status(
+                "📲 <b>Ab is number se login code request karo.</b>\n"
+                f"⏳ {elapsed:.0f}s / {WAIT_FOR_CODE_SECONDS:.0f}s … 777000 chat watch ho rahi hai"
+            )
+
         try:
             scan = await recent_otp_codes(
                 session,
                 wait_seconds=WAIT_FOR_CODE_SECONDS,
                 fresh_seconds=FRESH_CODE_SECONDS,
                 settle_seconds=SETTLE_SECONDS,
+                on_wait=waiting,
             )
         except Exception as exc:
+            hint = session_error_hint(exc)
+            if hint:
+                return await status(
+                    f"❌ <b>Scan failed</b>\n{hint}\n"
+                    f"<code>{esc(f'{type(exc).__name__}: {exc}')}</code>"
+                )
             return await _fail(conv, exc)
 
         if not scan.peer_found:
@@ -196,10 +216,11 @@ async def otp_finder(event) -> None:
             return await status(
                 "❌ <b>Koi code nahi mila</b>\n"
                 f"{scan.scanned} messages dekhe. Naya code request karke <b>D</b> dabao."
+                + _message_block(scan.latest_body)
                 + _recent_chat_evidence(scan)
             )
 
-        code, when, _body = scan.codes[0]
+        code, when, body = scan.codes[0]
         aged = relative_time(when)
         if not scan.fresh:
             # A code that was already in the chat before the wait is the previous
@@ -211,10 +232,14 @@ async def otp_finder(event) -> None:
                 f"Is session{who} ka <b>purana</b> code: <code>{esc(code)}</code> · {esc(aged)}\n"
                 "Agar isi number se login kar rahe ho to code SMS pe aaya hoga; "
                 "warna ye session kisi dusre number ka hai."
+                + _message_block(body or scan.latest_body)
                 + _recent_chat_evidence(scan)
             )
 
-        await status(f"<pre>{esc(spaced_digits(code))}</pre>\n<code>{esc(code)}</code> · {esc(aged)}")
+        await status(
+            f"<pre>{esc(spaced_digits(code))}</pre>\n<code>{esc(code)}</code> · {esc(aged)}"
+            + _message_block(body or scan.latest_body)
+        )
         await log_event("🔍 OTP scanned", await _sender(event))
 
 
