@@ -107,6 +107,7 @@ def scan_env(monkeypatch):
         env, "CONFIG", replace(env.CONFIG, action_delay=0, broadcast_delay=0)
     )
     func._CODE_CACHE.clear()
+    func._SESSION_CLIENTS.clear()
     for task in list(func._WATCHERS.values()):
         task.cancel()
     func._WATCHERS.clear()
@@ -114,6 +115,7 @@ def scan_env(monkeypatch):
     for task in list(func._WATCHERS.values()):
         task.cancel()
     func._WATCHERS.clear()
+    func._SESSION_CLIENTS.clear()
     func._CODE_CACHE.clear()
 
 
@@ -867,7 +869,7 @@ def test_reply_warns_about_deleted_code_messages():
 
     assert "4 message delete ho gaya" in reply
     assert "D</b> dobara dabao" in reply
-    assert "otp-11" in reply
+    assert "otp-12" in reply
     assert "+996704787850" in reply
 
 
@@ -883,7 +885,7 @@ def test_reply_footer_names_the_session_and_the_chat_state():
 
     reply = _reply(scan, minutes=3)
 
-    assert "<i>otp-11 · +996704787850 · 20 msgs · newest #11977" in reply
+    assert "<i>otp-12 · +996704787850 · 20 msgs · newest #11977" in reply
 
 
 class HuntClient(ServiceClient):
@@ -1089,6 +1091,101 @@ def test_a_dead_auth_key_gets_a_relogin_hint():
 
     assert hint is not None
     assert "log in again" in hint
+
+
+async def test_deep_scan_finds_a_code_older_than_the_recent_window(scan_env):
+    old = message("Login code: 557815", minutes_ago=60 * 24 * 30, message_id=100)
+    filler = [message("hello", minutes_ago=60 * 24 * day, message_id=200 + day) for day in range(1, 20)]
+    client = HuntClient([message("Login code: 111111", minutes_ago=5, message_id=900), *filler, old])
+    use_client(scan_env, client)
+
+    deep = await func.deep_code_search(telethon_session(), "557815")
+
+    assert deep.found is True
+    assert deep.hits[0].message_id == 100
+    assert deep.service_scanned >= 20
+
+
+async def test_deep_scan_reports_counts_when_the_code_is_nowhere(scan_env):
+    client = HuntClient(
+        [message("Login code: 111111", minutes_ago=5, message_id=900)],
+        chats=[(-100777, "Some Channel", [message("nothing", minutes_ago=1, message_id=12)])],
+    )
+    use_client(scan_env, client)
+
+    deep = await func.deep_code_search(telethon_session(), "557815")
+
+    assert deep.found is False
+    assert deep.service_scanned == 1
+    assert deep.dialogs_scanned == 1
+    assert deep.chat_scanned == 1
+
+
+class FakeTelegramClient:
+    """Counts constructions so the single-connection rule can be asserted."""
+
+    instances = 0
+
+    def __init__(self, *_args, **_kwargs):
+        FakeTelegramClient.instances += 1
+        self.connected = False
+
+    async def connect(self):
+        self.connected = True
+
+    def is_connected(self):
+        return self.connected
+
+    async def disconnect(self):
+        self.connected = False
+
+
+async def test_one_connection_is_reused_while_a_watcher_is_alive(scan_env, monkeypatch):
+    FakeTelegramClient.instances = 0
+    monkeypatch.setattr(func, "TelegramClient", FakeTelegramClient)
+    monkeypatch.setattr(func, "watcher_running", lambda _session: True)
+    sid = telethon_session()
+
+    async with func.user_client(sid) as first:
+        pass
+    async with func.user_client(sid) as second:
+        pass
+
+    assert first is second
+    assert FakeTelegramClient.instances == 1
+
+
+async def test_concurrent_scans_share_the_same_client(scan_env, monkeypatch):
+    FakeTelegramClient.instances = 0
+    monkeypatch.setattr(func, "TelegramClient", FakeTelegramClient)
+    monkeypatch.setattr(func, "watcher_running", lambda _session: True)
+    sid = telethon_session()
+    seen = []
+
+    async def grab():
+        async with func.user_client(sid) as client:
+            seen.append(client)
+
+    await asyncio.gather(grab(), grab(), grab())
+
+    assert len({id(client) for client in seen}) == 1
+    assert FakeTelegramClient.instances == 1
+
+
+async def test_the_client_is_closed_once_nothing_is_watching(scan_env, monkeypatch):
+    FakeTelegramClient.instances = 0
+    monkeypatch.setattr(func, "TelegramClient", FakeTelegramClient)
+    monkeypatch.setattr(func, "watcher_running", lambda _session: False)
+    sid = telethon_session()
+
+    async with func.user_client(sid) as first:
+        pass
+    async with func.user_client(sid) as second:
+        pass
+
+    assert first is not second
+    assert FakeTelegramClient.instances == 2
+    assert first.connected is False
 
 
 async def test_a_code_that_was_already_there_is_not_fresh(scan_env):
