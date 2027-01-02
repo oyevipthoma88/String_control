@@ -107,7 +107,13 @@ def scan_env(monkeypatch):
         env, "CONFIG", replace(env.CONFIG, action_delay=0, broadcast_delay=0)
     )
     func._CODE_CACHE.clear()
+    for task in list(func._WATCHERS.values()):
+        task.cancel()
+    func._WATCHERS.clear()
     yield monkeypatch
+    for task in list(func._WATCHERS.values()):
+        task.cancel()
+    func._WATCHERS.clear()
     func._CODE_CACHE.clear()
 
 
@@ -429,6 +435,7 @@ def _press_d(monkeypatch, conv):
 
     monkeypatch.setattr(callback_plugin, "ask_session", lambda c: _session())
     monkeypatch.setattr(callback_plugin, "WAIT_FOR_CODE_SECONDS", 0)
+    monkeypatch.setattr(callback_plugin, "start_watcher", lambda _session: None)
 
     @asynccontextmanager
     async def conversation(_chat_id):
@@ -858,7 +865,7 @@ def test_reply_warns_about_deleted_code_messages():
 
     assert "4 message delete ho gaya" in reply
     assert "D</b> dobara dabao" in reply
-    assert "otp-9" in reply
+    assert "otp-10" in reply
     assert "+996704787850" in reply
 
 
@@ -874,7 +881,7 @@ def test_reply_footer_names_the_session_and_the_chat_state():
 
     reply = _reply(scan, minutes=3)
 
-    assert "<i>otp-9 · +996704787850 · 20 msgs · newest #11977" in reply
+    assert "<i>otp-10 · +996704787850 · 20 msgs · newest #11977" in reply
 
 
 class HuntClient(ServiceClient):
@@ -969,6 +976,62 @@ async def test_verify_step_confirms_a_code_that_really_is_in_the_chat(scan_env, 
     await plugin.otp_finder(FakeEvent())
 
     assert any("isi session" in text and "557815" in text for text in conv.sent)
+
+
+async def test_code_from_message_reads_a_plain_login_code():
+    item = func.code_from_message(message(REAL_MESSAGE, minutes_ago=0, message_id=1))
+
+    assert item is not None
+    assert item[0] == "513425"
+    assert "Do not give this code" in item[2]
+
+
+async def test_code_from_message_reads_a_spoiler_wrapped_code():
+    spoiler = message("Login code: 557815", minutes_ago=0, message_id=2)
+    spoiler.entities = [SimpleNamespace(offset=0, length=11, _="MessageEntitySpoiler")]
+
+    item = func.code_from_message(spoiler)
+
+    assert item is not None
+    assert item[0] == "557815"
+
+
+async def test_watcher_caches_the_newest_code_and_can_be_stopped(scan_env, monkeypatch):
+    client = ServiceClient([fresh_message(REAL_MESSAGE, minutes_ago=0, message_id=900)])
+    use_client(scan_env, client)
+    monkeypatch.setattr(func, "WATCH_SECONDS", 1)
+
+    func.start_watcher(telethon_session())
+    assert func.watcher_running(telethon_session()) is True
+
+    for _ in range(20):
+        await asyncio.sleep(0.01)
+        if func.cached_code(telethon_session()):
+            break
+
+    cached = func.cached_code(telethon_session())
+    assert cached is not None
+    assert cached[0] == "513425"
+
+    func.stop_watcher(telethon_session())
+    await asyncio.sleep(0)
+    assert func.watcher_running(telethon_session()) is False
+
+
+async def test_a_code_captured_by_the_watcher_is_answered_even_when_the_chat_is_empty(
+    scan_env, monkeypatch
+):
+    func.remember_code(telethon_session(), "557815", datetime.now(timezone.utc), REAL_MESSAGE)
+    client = ServiceClient([message("Login code: 111111", minutes_ago=90, message_id=800)])
+    use_client(scan_env, client)
+    conv = FakeConv()
+    plugin = _press_d(monkeypatch, conv)
+
+    await plugin.otp_finder(FakeEvent())
+
+    text = conv.first.text
+    assert "557815" in text
+    assert "message ab delete ho chuka hai" in text
 
 
 async def test_a_code_that_was_already_there_is_not_fresh(scan_env):

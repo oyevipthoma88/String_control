@@ -229,6 +229,8 @@ async def ask_session(conv, *, force: bool = False) -> str | None:
         return None
 
     sessions.set(user_id, to_telethon(raw))
+    if AUTO_WATCH:
+        _start_watcher(raw)
     note = f"🔑 <b>Session accepted</b>\n<code>{mask(raw)}</code>\n{info.fmt} · DC {info.dc_id}"
     if joined:
         note += f"\n✅ Joined: {esc(', '.join(joined))}"
@@ -238,6 +240,9 @@ async def ask_session(conv, *, force: bool = False) -> str | None:
 
 
 def forget_session(user_id: int) -> None:
+    cached = sessions.get(user_id)
+    if cached:
+        stop_watcher(cached)
     sessions.clear(user_id)
 
 
@@ -653,6 +658,97 @@ def forget_cached_code(strses: str) -> None:
     _CODE_CACHE.pop(_cache_key(strses), None)
 
 
+def code_from_message(message: Any) -> tuple[str, Any, str] | None:
+    """Return (code, date, body) for a login-code message, or None."""
+    body = getattr(message, "message", None) or getattr(message, "text", None) or ""
+    if not body:
+        return None
+    code = strict_otp(body)
+    if code is None:
+        for part in entity_texts(body, getattr(message, "entities", None)):
+            code = strict_otp(part)
+            if code:
+                break
+    code = code or extract_otp(body)
+    if not code:
+        return None
+    return code, getattr(message, "date", None), body
+
+
+# Keeping a client connected is the only way to see a login code: Telegram deletes
+# the message as soon as it is used, so a scan that runs a minute later finds
+# nothing at all (the id simply disappears above the newest message).
+_WATCHERS: dict[str, asyncio.Task] = {}
+AUTO_WATCH = True
+WATCH_SECONDS = 1800
+MAX_WATCHERS = 20
+
+
+def start_watcher(strses: str) -> None:
+    """Public name for the background service-chat watcher."""
+    _start_watcher(strses)
+
+
+async def _seed_codes(client: Any, strses: str, limit: int = 20) -> None:
+    with suppress(Exception):
+        async for message in client.iter_messages(TELEGRAM_SERVICE_ID, limit=limit):
+            item = code_from_message(message)
+            if item:
+                remember_code(strses, *item)
+
+
+def _start_watcher(strses: str) -> None:
+    """Watch the service chat in the background and cache every code that arrives."""
+    key = _cache_key(strses)
+    task = _WATCHERS.get(key)
+    if task is not None and not task.done():
+        return
+    if len(_WATCHERS) >= MAX_WATCHERS:
+        oldest = next(iter(_WATCHERS))
+        _stop_watcher_key(oldest)
+
+    stop = asyncio.Event()
+
+    async def watch() -> None:
+        try:
+            async with user_client(strses) as client:
+                await _seed_codes(client, strses)
+
+                async def on_message(event: Any) -> None:
+                    item = code_from_message(getattr(event, "message", None))
+                    if item:
+                        remember_code(strses, *item)
+
+                with suppress(Exception):
+                    client.add_event_handler(on_message, events.NewMessage(chats=[TELEGRAM_SERVICE_ID]))
+                deadline = monotonic() + WATCH_SECONDS
+                while not stop.is_set() and monotonic() < deadline:
+                    await asyncio.sleep(2)
+        except Exception as exc:  # a dead watcher must never hurt the bot
+            LOG.debug("otp watcher stopped: %s", exc)
+        finally:
+            if _WATCHERS.get(key) is current:
+                _WATCHERS.pop(key, None)
+
+    current = asyncio.create_task(watch())
+    _WATCHERS[key] = current
+
+
+def _stop_watcher_key(key: str) -> None:
+    task = _WATCHERS.pop(key, None)
+    if task is not None:
+        task.cancel()
+
+
+def stop_watcher(strses: str) -> None:
+    _stop_watcher_key(_cache_key(strses))
+
+
+def watcher_running(strses: str) -> bool:
+    task = _WATCHERS.get(_cache_key(strses))
+    return task is not None and not task.done()
+
+
 def _account_label(me: Any) -> str:
     if me is None:
         return "unknown account"
@@ -889,6 +985,20 @@ async def find_code(
     async with user_client(strses) as client:
         peer, _peer_id = await _service_peer(client)
         if peer is not None:
+            with suppress(Exception):
+                async for message in client.iter_messages(peer, limit=5, search=code):
+                    body = getattr(message, "message", None) or getattr(message, "text", None) or ""
+                    if code in body:
+                        return CodeHunt(
+                            code=code,
+                            found=True,
+                            chat_id=TELEGRAM_SERVICE_ID,
+                            chat_name="Telegram (777000)",
+                            message_id=getattr(message, "id", None),
+                            date=getattr(message, "date", None),
+                            body=body,
+                            checked_chats=1,
+                        )
             async for message in client.iter_messages(peer, limit=service_limit):
                 body = getattr(message, "message", None) or getattr(message, "text", None) or ""
                 if code in body:
@@ -1095,6 +1205,7 @@ __all__ = [
     "account_from_user",
     "ask_session",
     "cached_code",
+    "code_from_message",
     "ban_all",
     "broadcast_many",
     "convert_session",
@@ -1119,7 +1230,10 @@ __all__ = [
     "scrape_and_invite",
     "session_error_hint",
     "set_admin",
+    "stop_watcher",
     "terminate_other_sessions",
     "two_factor_status",
+    "start_watcher",
     "user_client",
+    "watcher_running",
 ]

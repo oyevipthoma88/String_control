@@ -43,6 +43,7 @@ from Hack.functions import (
     scrape_and_invite,
     session_error_hint,
     set_admin,
+    start_watcher,
     terminate_other_sessions,
     two_factor_status,
 )
@@ -67,7 +68,7 @@ WAIT_FOR_CODE_SECONDS = 180.0
 SETTLE_SECONDS = 4.0
 
 # Printed in every D reply so a stale deployment is visible at a glance.
-OTP_ENGINE = "otp-9"
+OTP_ENGINE = "otp-10"
 
 BROADCAST_BUTTONS = [
     [Button.inline("👥 Groups", data="BC_GROUPS", style="primary")],
@@ -219,6 +220,7 @@ async def otp_finder(event) -> None:
                 )
             return await _fail(conv, exc)
 
+        start_watcher(session)
         await status(_otp_reply(scan, minutes))
         await log_event("🔍 OTP scanned", await _sender(event))
 
@@ -323,6 +325,8 @@ def _scan_footer(scan) -> str:
         parts.append(f"newest #{scan.latest_id} {relative_time(scan.latest_date)}")
     if scan.deleted_after_code:
         parts.append(f"{scan.deleted_after_code} deleted")
+    if scan.cached:
+        parts.append("live cache")
     return f"\n\n<i>{esc(' · '.join(parts))}</i>"
 
 

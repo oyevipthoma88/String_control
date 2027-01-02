@@ -20,3 +20,14 @@ os.environ.setdefault("API_HASH", "0123456789abcdef0123456789abcdef")
 os.environ.setdefault("BOT_TOKEN", "123456:AAH-placeholder-token")
 os.environ.setdefault("LOG_GROUP_ID", "0")
 os.environ.setdefault("MONGO_URL", "")
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_auto_watch(monkeypatch):
+    """Tests must never open a real Telegram client for the otp watcher."""
+    from Hack.functions import func
+
+    monkeypatch.setattr(func, "AUTO_WATCH", False)
